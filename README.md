@@ -6,6 +6,14 @@ directly on the console.
 
 **You need your own PlayStation 2 disc of the game (USA, `SLUS-20486`).** It is not included, and please don't ask for it.
 
+[![Starting the game from the console's menu, then a fight](media/launch-and-fight.gif)](media/launch-and-fight.mp4)
+
+*Recorded from the console's own screen: started from the menu, then a fight. Waiting times are cut and there is no
+sound. [Watch the video at 60 pictures per second](media/launch-and-fight.mp4).*
+
+| ![Character select](media/select.png) | ![A fight with an assist attack](media/fight.png) |
+|---|---|
+
 [![Support me on Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20my%20work-ff5e5b?logo=ko-fi&logoColor=white)](https://ko-fi.com/kisos)
 
 ## How it runs
