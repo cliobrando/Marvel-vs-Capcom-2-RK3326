@@ -1,0 +1,2114 @@
+diff --git a/port/CMakeLists.txt b/port/CMakeLists.txt
+index 126bf42ce..68554938d 100644
+--- a/port/CMakeLists.txt
++++ b/port/CMakeLists.txt
+@@ -302,15 +302,24 @@ if(MVC2_APP)
+       configure_file(${PORT_DIR}/web/${f} ${CMAKE_CURRENT_BINARY_DIR}/${f} COPYONLY)
+     endforeach()
+   else()
++    # MVC2_LIBARCH: the multiarch directory of the target's libraries (the
++    # toolchain file sets it; i386 when not set)
++    if(NOT MVC2_LIBARCH)
++      set(MVC2_LIBARCH i386-linux-gnu)
++    endif()
+     set(MVC2_SDL2_INCLUDE "/usr/include/SDL2" CACHE PATH "SDL2 headers")
+     find_library(MVC2_SDL2_LIB NAMES SDL2-2.0 SDL2 libSDL2-2.0.so.0
+-      PATHS /usr/lib/i386-linux-gnu NO_DEFAULT_PATH)
+-    if(NOT MVC2_SDL2_LIB AND EXISTS /usr/lib/i386-linux-gnu/libSDL2-2.0.so.0)
+-      set(MVC2_SDL2_LIB /usr/lib/i386-linux-gnu/libSDL2-2.0.so.0)
++      PATHS /usr/lib/${MVC2_LIBARCH} NO_DEFAULT_PATH)
++    if(NOT MVC2_SDL2_LIB AND EXISTS /usr/lib/${MVC2_LIBARCH}/libSDL2-2.0.so.0)
++      set(MVC2_SDL2_LIB /usr/lib/${MVC2_LIBARCH}/libSDL2-2.0.so.0)
++    endif()
++    # The system SDL2 headers are multiarch: SDL_config.h includes
++    # <SDL2/_real_SDL_config.h>.  The target's own copy when installed, else the
++    # x86_64 one (which already has the 32-bit x86 branches).
++    file(GLOB _sdl_real /usr/include/${MVC2_LIBARCH}/SDL2/_real_SDL_config.h)
++    if(NOT _sdl_real)
++      file(GLOB _sdl_real /usr/include/*-linux-gnu/SDL2/_real_SDL_config.h)
+     endif()
+-    # The system SDL2 headers are multiarch (x86_64): SDL_config.h includes
+-    # <SDL2/_real_SDL_config.h>, which already has the 32-bit branches.
+-    file(GLOB _sdl_real /usr/include/*-linux-gnu/SDL2/_real_SDL_config.h)
+     if(_sdl_real)
+       list(GET _sdl_real 0 _sdl_real)
+       file(COPY ${_sdl_real} DESTINATION ${CMAKE_BINARY_DIR}/sdl2_shim/SDL2)
+diff --git a/port/audio/audio.c b/port/audio/audio.c
+index 1cc1fc7f3..475920be2 100644
+--- a/port/audio/audio.c
++++ b/port/audio/audio.c
+@@ -205,6 +205,17 @@ void padx_set_output_mono(int mono) { audio_lock(); A.bgm.mono = mono != 0; audi
+ uint32_t padx_get_time(void) { return A.bgm.played; }
+ 
+ /* ---- mixing ---- */
++/* testing (MVC2_STATS_LOG): peak and cut samples of the mix, the callback's longest
++ * time and the longest wait between two callbacks since the last line */
++static float au_peak;
++static long au_clip, au_calls;
++static double au_max_ms, au_sum_ms, au_gap_ms;
++void audio_stats(char *out, int n)
++{
++    SDL_snprintf(out, (size_t)n, "peak %.2f limited %ld, callback avg %.2f max %.1f ms, longest gap %.1f ms, %ld calls", au_peak,
++                 au_clip, au_calls ? au_sum_ms / au_calls : 0.0, au_max_ms, au_gap_ms, au_calls);
++    au_peak = 0; au_clip = au_calls = 0; au_max_ms = au_sum_ms = au_gap_ms = 0;
++}
+ void audio_render(float *out, int frames)
+ {
+     memset(out, 0, sizeof(float) * 2 * frames);
+@@ -213,8 +224,19 @@ void audio_render(float *out, int frames)
+         for (int i = 0; i < 2 * frames; i++) out[i] *= A.sfx;
+     bgm_render(&A.bgm, out, frames);
+     float g = A.master;
++    /* limiter: a mix above full scale is turned down at once and comes back over
++     * about 0.2 s; cutting the peaks instead crackles.  Below full scale nothing changes. */
++    static float lim = 1.0f;
++    for (int i = 0; i < 2 * frames; i += 2) {
++        float p = fmaxf(fabsf(out[i]), fabsf(out[i + 1])) * g;
++        if (lim < 1.0f) lim = lim > 0.9999f ? 1.0f : lim + (1.0f - lim) * (1.0f / 9600);
++        if (p * lim > 1.0f) { lim = 1.0f / p; au_clip++; }
++        if (lim < 1.0f) { out[i] *= lim; out[i + 1] *= lim; }
++    }
+     for (int i = 0; i < 2 * frames; i++) {
+         float x = out[i] * g;
++        float ax = fabsf(x);
++        if (ax > au_peak) au_peak = ax;
+         out[i] = x > 1.0f ? 1.0f : x < -1.0f ? -1.0f : x;
+     }
+ }
+@@ -232,8 +254,17 @@ static void SDLCALL device_cb(void *ud, Uint8 *stream, int len)
+     (void)ud;
+     float *out = (float *)stream;
+     int frames = len / (int)(2 * sizeof(float));
++    static Uint64 last;
++    double f = 1000.0 / (double)SDL_GetPerformanceFrequency();
++    Uint64 t0 = SDL_GetPerformanceCounter();
++    if (last && (double)(t0 - last) * f > au_gap_ms) au_gap_ms = (double)(t0 - last) * f;
++    last = t0;
+     if (A.dev_rate == AUDIO_RATE) audio_render(out, frames);
+     else rs_stream_run(&A.out_rs, pull48, NULL, out, frames);
++    double ms = (double)(SDL_GetPerformanceCounter() - t0) * f;
++    if (ms > au_max_ms) au_max_ms = ms;
++    au_sum_ms += ms;
++    au_calls++;
+ }
+ #endif
+ 
+@@ -439,7 +470,7 @@ int audio_init(int open_device)
+     want.freq = AUDIO_RATE;
+     want.format = AUDIO_F32SYS;
+     want.channels = 2;
+-    want.samples = 512;
++    want.samples = getenv("MVC2_AUDIO_BUF") ? (Uint16)atoi(getenv("MVC2_AUDIO_BUF")) : 1024; /* 512 ran dry on ALSA mixers with a 23 ms period */
+     want.callback = device_cb;
+     A.dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, SDL_AUDIO_ALLOW_FREQUENCY_CHANGE);
+     if (!A.dev) {
+diff --git a/port/audio/synth.c b/port/audio/synth.c
+index e0e66bb68..cef905a2c 100644
+--- a/port/audio/synth.c
++++ b/port/audio/synth.c
+@@ -268,6 +268,34 @@ static inline float smp(const VagPcm *src, long i)
+     return src->pcm[i] * (1.0f / 32768.0f);
+ }
+ 
++/* sum of RS_TAPS samples times the weights between table rows r0 and r1 */
++#ifdef __ARM_NEON
++#include <arm_neon.h>
++static inline float taps_s16(const float *r0, const float *r1, float a, const int16_t *p)
++{
++    float32x4_t s0 = vdupq_n_f32(0), s1 = s0;
++    for (int k = 0; k < RS_TAPS; k += 8) {
++        int16x8_t v = vld1q_s16(p + k);
++        float32x4_t a0 = vld1q_f32(r0 + k), a1 = vld1q_f32(r0 + k + 4);
++        a0 = vmlaq_n_f32(a0, vsubq_f32(vld1q_f32(r1 + k), a0), a);
++        a1 = vmlaq_n_f32(a1, vsubq_f32(vld1q_f32(r1 + k + 4), a1), a);
++        s0 = vmlaq_f32(s0, a0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(v))));
++        s1 = vmlaq_f32(s1, a1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(v))));
++    }
++    s0 = vaddq_f32(s0, s1);
++    float32x2_t t = vadd_f32(vget_low_f32(s0), vget_high_f32(s0));
++    return vget_lane_f32(vpadd_f32(t, t), 0);
++}
++#else
++static inline float taps_s16(const float *r0, const float *r1, float a, const int16_t *p)
++{
++    float x = 0;
++    for (int k = 0; k < RS_TAPS; k++) x += (r0[k] + a * (r1[k] - r0[k])) * p[k];
++    return x;
++}
++#endif
++
++long synth_voice_calls[2]; /* testing (MVC2_STATS_LOG): samples rendered at step <= 1, above */
+ void synth_render(Synth *s, float *out, int frames)
+ {
+     float w[RS_MAX_TAPS];
+@@ -276,6 +304,7 @@ void synth_render(Synth *s, float *out, int frames)
+         if (!v->active) continue;
+         const VagPcm *src = v->src;
+         float scale = v->step > 1 ? (float)v->step : 1.0f;
++        synth_voice_calls[scale > 1.0f] += frames;
+         for (int o = 0; o < frames; o++) {
+             /* end of a one-shot sample: the SPU2 voice stops */
+             if (!src->looped && v->pos >= src->len) { v->active = 0; break; }
+@@ -300,10 +329,18 @@ void synth_render(Synth *s, float *out, int frames)
+                 long base = i0 - (RS_HALF - 1);
+                 if (base >= 0 && base + RS_TAPS <= src->len) {
+                     const int16_t *p = src->pcm + base;
+-                    for (int k = 0; k < RS_TAPS; k++) x += (r0[k] + a * (r1[k] - r0[k])) * p[k];
+-                    x *= 1.0f / 32768.0f;
++                    x = taps_s16(r0, r1, a, p) * (1.0f / 32768.0f);
+                 } else {
+-                    for (int k = 0; k < RS_TAPS; k++) x += (r0[k] + a * (r1[k] - r0[k])) * smp(src, base + k);
++                    /* over the start, the end or the loop: gather the samples, then the same sum */
++                    int16_t t[RS_TAPS];
++                    long i = base;
++                    for (int k = 0; k < RS_TAPS; k++, i++) {
++                        if (i >= src->len && src->looped)
++                            for (long body = src->len - src->loop_start; i >= src->len; i -= body)
++                                if (body <= 0) { i = src->len; break; }
++                        t[k] = i < 0 || i >= src->len ? 0 : src->pcm[i];
++                    }
++                    x = taps_s16(r0, r1, a, t) * (1.0f / 32768.0f);
+                 }
+             } else {
+                 int n, first = rs_weights(frac, scale, w, &n);
+diff --git a/port/cmake/armhf-clang.cmake b/port/cmake/armhf-clang.cmake
+new file mode 100644
+index 000000000..2ae000d3f
+--- /dev/null
++++ b/port/cmake/armhf-clang.cmake
+@@ -0,0 +1,13 @@
++# 32-bit ARM host build (hard-float, Linux): pointers fit the game's u32
++# fields, like i386.  The ARM EABI aligns long long/double to 8 inside
++# structs, as the EE ABI does, so no -malign-double equivalent is needed.
++# Needs clang, the armhf cross binutils/libgcc (gcc-arm-linux-gnueabihf) and
++# the armhf SDL2 (libsdl2-dev:armhf).  Tuned for the Cortex-A35 (RK3326).
++set(CMAKE_SYSTEM_NAME Linux)
++set(CMAKE_SYSTEM_PROCESSOR armv7l)
++set(CMAKE_C_COMPILER clang)
++set(CMAKE_C_COMPILER_TARGET arm-linux-gnueabihf)
++set(CMAKE_C_FLAGS_INIT "-mcpu=cortex-a35 -mfpu=neon-fp-armv8 -mfloat-abi=hard")
++set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
++# where port/CMakeLists.txt looks for the SDL2 library and its multiarch config header
++set(MVC2_LIBARCH arm-linux-gnueabihf)
+diff --git a/port/host/fe/fe_main.c b/port/host/fe/fe_main.c
+index 5bf94e5cc..04433b7ae 100644
+--- a/port/host/fe/fe_main.c
++++ b/port/host/fe/fe_main.c
+@@ -313,6 +313,8 @@ static struct {
+     long quiet;
+     double cost;              /* ms per speculated step, smoothed */
+     int slow, logged;
++    int runs;                 /* the first steps: a device far too slow is told at once */
++    double sum;
+ } RA;
+ 
+ static int runahead_ok(void)
+@@ -375,13 +377,68 @@ static void runahead_step(void)
+                      ra_state_bytes() / 1048576.0, ms);
+             RA.logged = 1;
+         }
+-        if (RA.cost > 8.0 && RA.quiet > 600 && !fe_state_hash_every) { /* not while testing */
++        if (RA.runs < 20) {
++            RA.sum += ms;
++            if (++RA.runs == 20 && RA.sum / 20 > 12.0 && !fe_state_hash_every) {
++                host_log("run-ahead: off (%.1f ms per step on this device, far over the budget of 8 ms)", RA.sum / 20);
++                RA.slow = 1;
++            }
++        }
++        if (!RA.slow && RA.cost > 8.0 && RA.quiet > 600 && !fe_state_hash_every) { /* not while testing */
+             host_log("run-ahead: off (%.1f ms per step on this device, budget 8 ms)", RA.cost);
+             RA.slow = 1;
+         }
+     }
+ }
+ 
++#if defined(__linux__) && defined(__arm__)
++/* testing: MVC2_PROF=FILE writes 1000 program counters and return addresses a
++ * second of CPU time from frame MVC2_PROF_FROM on (port/tools/prof_report.py) */
++#include <signal.h>
++#include <sys/time.h>
++#include <ucontext.h>
++#include <unistd.h>
++#include <sys/syscall.h>
++static uint32_t *prof_buf;
++static int prof_n, prof_cap = 200000;
++static void prof_tick(int sig, siginfo_t *si, void *uc)
++{
++    (void)sig; (void)si;
++    const mcontext_t *m = &((ucontext_t *)uc)->uc_mcontext;
++    int k = __atomic_fetch_add(&prof_n, 1, __ATOMIC_RELAXED);
++    if (k < prof_cap) { prof_buf[3 * k] = m->arm_pc; prof_buf[3 * k + 1] = m->arm_lr; prof_buf[3 * k + 2] = (uint32_t)syscall(SYS_gettid); }
++}
++static void prof_end(void)
++{
++    struct itimerval off = { { 0, 0 }, { 0, 0 } };
++    setitimer(ITIMER_PROF, &off, NULL);
++    FILE *f = fopen(getenv("MVC2_PROF"), "w"), *maps = fopen("/proc/self/maps", "r");
++    char l[512];
++    if (!f || !maps) return;
++    while (fgets(l, sizeof l, maps)) if (strstr(l, "r-xp")) fprintf(f, "map %s", l);
++    for (int k = 0; k < prof_n && k < prof_cap; k++) fprintf(f, "%x %x %d\n", prof_buf[3 * k], prof_buf[3 * k + 1], (int)prof_buf[3 * k + 2] - (int)getpid());
++    fclose(f); fclose(maps);
++}
++static void prof_step(void)
++{
++    static int state = -1, from;
++    if (state < 0) { state = getenv("MVC2_PROF") != NULL; from = getenv("MVC2_PROF_FROM") ? atoi(getenv("MVC2_PROF_FROM")) : 1500; }
++    if (state != 1 || mvc2_host_frame < from) return;
++    state = 2;
++    prof_buf = (uint32_t *)calloc((size_t)prof_cap, 12);
++    struct sigaction sa;
++    memset(&sa, 0, sizeof sa);
++    sa.sa_sigaction = prof_tick;
++    sa.sa_flags = SA_SIGINFO | SA_RESTART;
++    sigaction(SIGPROF, &sa, NULL);
++    struct itimerval on = { { 0, 1000 }, { 0, 1000 } };
++    setitimer(ITIMER_PROF, &on, NULL);
++    atexit(prof_end);
++}
++#else
++static void prof_step(void) {}
++#endif
++
+ static void update(void *u)
+ {
+     PadRaw p0, p1;
+@@ -389,6 +446,7 @@ static void update(void *u)
+     (void)u;
+     if (!A.booted)
+         return;
++    prof_step();
+     if (fe_ui_step())
+         return; /* the settings menu opened: this step's buttons were for it */
+     p0 = *plat_pad(0);
+@@ -417,14 +475,46 @@ static void update(void *u)
+     if (runahead_ok()) {
+         runahead_step();
+     } else {
++        static int script_skip = -1; /* testing: MVC2_SCRIPT_SKIP=1, a script run skips draws like play does */
++        if (script_skip < 0) script_skip = getenv("MVC2_SCRIPT_SKIP") != NULL;
+         r_set_discard(!A.force_draw &&
+-                      ((!S.n && !plat_step_is_last() && A.nshot == 0 && A.shot_every == 0) ||
++                      (((!S.n || script_skip) && !plat_step_is_last() && A.nshot == 0 && A.shot_every == 0) ||
+                        (A.draw_every > 1 && (mvc2_host_frame + 1) % A.draw_every != 0)));
+         mvc2_frame();
+         r_set_discard(0);
+         fe_state_hash_check();
+     }
+     fe_audio_frame();
++    { /* testing: MVC2_STATS_LOG=N logs the frame rate and step costs every N steps */
++        static int every = -1;
++        if (every < 0) every = getenv("MVC2_STATS_LOG") ? atoi(getenv("MVC2_STATS_LOG")) : 0;
++        if (every > 0 && mvc2_host_frame % every == 0) {
++            extern const char *mvc2_stats_json(void);
++            extern long fe_up_tex, fe_up_tex_bytes, fe_up_pal, fe_sig_calls;
++            host_log("stats %s up/step tex %.1f (%.0f KB) pal %.1f sig %.0f", mvc2_stats_json(), fe_up_tex / (double)every,
++                     fe_up_tex_bytes / 1024.0 / every, fe_up_pal / (double)every, fe_sig_calls / (double)every);
++            fe_up_tex = fe_up_tex_bytes = fe_up_pal = fe_sig_calls = 0;
++            extern void plat_swap_times(double *swap, double *start);
++            double sw, st;
++            plat_swap_times(&sw, &st);
++            host_log("stats swap %.1f ms, start %.1f ms per picture", sw, st);
++            extern void audio_stats(char *out, int n);
++            char au[160];
++            audio_stats(au, sizeof au);
++            extern long synth_voice_calls[2];
++            host_log("stats sound %s, voices %.1f, pitched up %.1f", au, synth_voice_calls[0] / (800.0 * every), synth_voice_calls[1] / (800.0 * every));
++            synth_voice_calls[0] = synth_voice_calls[1] = 0;
++            extern long r_direct_made;
++            host_log("stats direct textures made %ld", r_direct_made);
++            extern long mesh_variant_count[16];
++            {
++                long *c = mesh_variant_count;
++                host_log("stats mesh draws by discards (none adc atest both): %ld %ld %ld %ld, lean %ld %ld %ld %ld, lean fog %ld %ld %ld %ld",
++                         c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[12], c[13], c[14], c[15]);
++            }
++            memset(mesh_variant_count, 0, sizeof mesh_variant_count);
++        }
++    }
+     for (i = 0; i < A.nshot; i++)
+         if (A.shot[i].frame == mvc2_host_frame)
+             write_shot(A.shot[i].path);
+diff --git a/port/host/fe/fe_mesh.c b/port/host/fe/fe_mesh.c
+index 277ebf4c3..9e270b4d2 100644
+--- a/port/host/fe/fe_mesh.c
++++ b/port/host/fe/fe_mesh.c
+@@ -183,7 +183,10 @@ int func_003F2B70(void *clay, void *chunk)
+ int func_003EE6F0(void *clay, unsigned int flags)
+ {
+     ra_unsafe("mesh build");
++    extern double plat_now_ms(void), r_step_ms[4]; /* testing: MVC2_SLOW_STEP */
++    double t0 = plat_now_ms();
+     int h = func_003EE6F0__game(clay, flags);
++    r_step_ms[2] += plat_now_ms() - t0;
+     if (h > 0 && h < MAX_CLAY) {
+         fe_sync_state();
+         clay_chunk[h] = clay == last_clay ? last_chunk : 0;
+diff --git a/port/host/fe/fe_render.c b/port/host/fe/fe_render.c
+index 7c6e10eee..4a578e83c 100644
+--- a/port/host/fe/fe_render.c
++++ b/port/host/fe/fe_render.c
+@@ -25,6 +25,7 @@
+ #include "host_render.h"
+ #include "runahead.h"
+ #include "../../render/render.h"
++int r_discarding(void); /* render/r_internal.h */
+ 
+ extern int func_003E0DB0(unsigned int, void *, void *, unsigned int);
+ extern int func_003DD030(int);
+@@ -36,13 +37,22 @@ int fe_cnt[8]; /* tri_tex, tri, sprite, quad, fill, tri_tex rejected, sprite rej
+ /* ---------------- texture / palette records -> GL ---------------- */
+ #define NTEX 0x181
+ #define NPAL 0x101
+-typedef struct { u32 sig; int used; } Sync;
++/* seen: the frame (fe_sync_frame) whose check found the record unchanged.
++ * A record bound many times in one frame (every character sprite) is
++ * sampled once per frame: a sample costs a cache miss per byte checked
++ * (about 350 checks per fight step; on the R36's Cortex-A35 a fight step
++ * took 33 ms with them and 18 ms without, 2026-11-18).  The unlock calls
++ * still re-sync at once (used = 0). */
++typedef struct { u32 sig; int used; u32 seen; } Sync;
++static u32 fe_sync_frame = 1;
+ static Sync tsync[NTEX], psync[NPAL];
+ /* run-ahead: what a speculative frame uploaded, re-synced from the restored
+  * game memory afterwards (fe_render_ra_resync), so GL never shows a texture
+  * or palette from a frame that was thrown away */
+ static unsigned char spec_tex[NTEX], spec_pal[NPAL];
+ static int spec_any;
++/* testing (MVC2_STATS_LOG): uploads since the last stats line */
++long fe_up_tex, fe_up_tex_bytes, fe_up_pal, fe_sig_calls;
+ 
+ static u32 sample_sig(const u8 *p, u32 n, u32 seed)
+ {
+@@ -76,9 +86,12 @@ static void sync_pal(u32 pi)
+     n = *(s16 *)(e + 0x18) * *(s16 *)(e + 0x1A);
+     if (n <= 0 || n > 256)
+         n = 16;
++    if (psync[pi].used && psync[pi].seen == fe_sync_frame)
++        return;
+     cpsm = *(s32 *)(e + 0x1C);
+     src = (u8 *)(uintptr_t)func_003DD030(*(s32 *)(e + 0x28));
+     sig = sample_sig(src, (u32)(cpsm == 2 ? n * 2 : n * 4), (u32)n << 8 | (u32)cpsm);
++    psync[pi].seen = fe_sync_frame;
+     if (psync[pi].used && psync[pi].sig == sig)
+         return;
+     for (i = 0; i < n; i++) {
+@@ -97,6 +110,7 @@ static void sync_pal(u32 pi)
+             o[3] = gs_alpha(src[4 * s + 3]);
+         }
+     }
++    fe_up_pal++;
+     fl_pal_define(pi << 16, n, rgba);
+     if (mvc2_speculating) spec_pal[pi] = 1, spec_any = 1;
+     psync[pi].sig = sig;
+@@ -119,8 +133,12 @@ static void sync_tex(u32 ti)
+     size = *(u32 *)(e + 8);
+     if (w <= 0 || h <= 0 || w > 1024 || h > 1024)
+         return;
++    if (tsync[ti].used && tsync[ti].seen == fe_sync_frame)
++        return;
+     src = (u8 *)(uintptr_t)func_003DD030(*(s32 *)(e + 0x28));
++    fe_sig_calls++;
+     sig = sample_sig(src, size, (u32)psm << 24 ^ (u32)w << 12 ^ (u32)h);
++    tsync[ti].seen = fe_sync_frame;
+     if (tsync[ti].used && tsync[ti].sig == sig)
+         return;
+     if (*(s32 *)(e + 0x20) != 0)
+@@ -171,6 +189,8 @@ static void sync_tex(u32 ti)
+         }
+         break;
+     }
++    fe_up_tex++;
++    fe_up_tex_bytes += (fmt == FL_TEX_RGBA32 ? 4 : 1) * n;
+     fl_tex_define(ti, w, h, fmt, pix);
+     free(pix);
+     if (fe_log_tex)
+@@ -212,8 +232,34 @@ int fe_pal_rgba16(u32 pi, u8 rgba[64])
+     return 0;
+ }
+ 
++/* A step whose drawing is skipped needs no textures: its handles are noted and
++ * checked at the next step that draws (a texture bound in a skipped step may
++ * still be current then).  MVC2_SYNC_ALWAYS=1 (testing): check every step. */
++#define NLATE 1024
++static u32 late[NLATE];
++static int nlate;
++static void sync_late(void)
++{
++    int i, n = nlate;
++    nlate = 0;
++    for (i = 0; i < n; i++) {
++        sync_tex(late[i] & 0xFFFF);
++        sync_pal(late[i] >> 16);
++    }
++}
++
+ void fe_sync_handle(u32 hnd)
+ {
++    static int always = -1;
++    if (always < 0) always = getenv("MVC2_SYNC_ALWAYS") != NULL;
++    if (!always && r_discarding()) {
++        int i;
++        for (i = 0; i < nlate; i++)
++            if (late[i] == hnd) return;
++        if (nlate < NLATE) { late[nlate++] = hnd; return; }
++    } else if (nlate) {
++        sync_late();
++    }
+     sync_tex(hnd & 0xFFFF);
+     sync_pal(hnd >> 16);
+ }
+@@ -294,6 +340,8 @@ void func_00170D30(void)
+         if (at == -2) at = getenv("MVC2_MESH_DUMP") ? atol(getenv("MVC2_MESH_DUMP")) : -1;
+         if (at == mvc2_host_frame) fprintf(stderr, "[mesh] frame begin %ld\n", mvc2_host_frame);
+     }
++    fe_sync_frame++;
++    if (nlate && !r_discarding()) sync_late();
+     fl_frame_begin();
+     func_00170D30__game();
+ }
+diff --git a/port/host/fe/fe_ui.c b/port/host/fe/fe_ui.c
+index ee35de2b3..03584d6bc 100644
+--- a/port/host/fe/fe_ui.c
++++ b/port/host/fe/fe_ui.c
+@@ -114,8 +114,8 @@ static const SetDesc k_opts[] = {
+       "Wait for the display refresh. The game logic always runs at 60 Hz either way.", 0 },
+     { "video.frame_skip", "Drop frames when slow", SET_SECTION_VIDEO, SET_BOOL, 1, 0, 1, NULL, NULL, ap_frameskip,
+       SET_FIXED, "On a slow device skip drawing, never game logic, so the game keeps full speed.", 0 },
+-    { "video.fps", "Show FPS and latency", SET_SECTION_VIDEO, SET_BOOL, 0, 0, 1, NULL, NULL, ap_fps, SET_FIXED,
+-      "Display rate, logic rate and input-to-logic latency in the corner.", 0 },
++    { "video.fps", "Show FPS", SET_SECTION_VIDEO, SET_BOOL, 0, 0, 1, NULL, NULL, ap_fps, 0,
++      "Pictures per second in the corner, and the game's speed when it is below 100%.", 0 },
+     { "audio.volume", "Master volume", SET_SECTION_AUDIO, SET_INT, 100, 0, 100, NULL, NULL, ap_vol, 0, NULL, 5 },
+     { "audio.music", "Music volume", SET_SECTION_AUDIO, SET_INT, 100, 0, 100, NULL, NULL, ap_music, 0, NULL, 5 },
+     { "audio.sfx", "Effects and voices", SET_SECTION_AUDIO, SET_INT, 100, 0, 100, NULL, NULL, ap_sfx, 0, NULL, 5 },
+@@ -488,6 +488,13 @@ static void draw_fps(int W, int H)
+              s.render_fps, s.logic_fps, s.update_ms, s.refresh_hz, s.lat_avg_ms, s.lat_avg_ms / (1000.f / 60.f),
+              s.lat_max_ms / (1000.f / 60.f), s.dropped_render ? "  skip" : "");
+     float w = r_overlay_text_width(px, b);
++    if (w + 6 * px + 8 > W) { /* a small screen: only what matters, in larger letters */
++        int speed = (int)(s.logic_fps / 60.f * 100.f + 0.5f);
++        px = g_px;
++        if (speed < 97 && s.logic_fps > 0) snprintf(b, sizeof b, "%.0f FPS  SPEED %d%%", s.render_fps, speed);
++        else snprintf(b, sizeof b, "%.0f FPS", s.render_fps);
++        w = r_overlay_text_width(px, b);
++    }
+     r_overlay_rect(4, 4, w + 6 * px, 10 * px, 0xA0000000);
+     r_overlay_text(4 + 3 * px, 4 + 1.5f * px, px, 0xFF80FF80, b);
+     (void)W; (void)H;
+diff --git a/port/include/ps2_compat.h b/port/include/ps2_compat.h
+index 0f27d57d6..0c321e6c1 100644
+--- a/port/include/ps2_compat.h
++++ b/port/include/ps2_compat.h
+@@ -56,6 +56,11 @@ void ps2_asm_stmt(const char *file, int line, const char *tmpl);
+ #if defined(__wasm__)
+ #define PS2_DATA_ALIAS(name, base, off, size) \
+     __asm__(".weak " #name "\n.set " #name ", " #base "+" #off "\n");
++#elif defined(__arm__)
++/* in ARM assembly '@' starts a comment: the symbol type is written %object */
++#define PS2_DATA_ALIAS(name, base, off, size) \
++    __asm__(".weak " #name "\n.type " #name ",%object\n.set " #name ", " #base "+" #off \
++            "\n.size " #name ", " #size "\n");
+ #else
+ #define PS2_DATA_ALIAS(name, base, off, size) \
+     __asm__(".weak " #name "\n.type " #name ",@object\n.set " #name ", " #base "+" #off \
+@@ -78,9 +83,18 @@ void ps2_asm_stmt(const char *file, int line, const char *tmpl);
+ /* ---- EE varargs walkers (hostify R15) -------------------------------- */
+ /* `(T *)__builtin_next_arg(last) - K` (a pointer into the EE register save
+  * area) becomes a host va_start; va_list is a plain pointer on i386 and
+- * wasm32, and the game's vfprintf reads it with __builtin_va_arg. */
++ * wasm32, and the game's vfprintf reads it with __builtin_va_arg.  On 32-bit
++ * ARM va_list is struct { void *__ap; }: the pointer is its only member, and
++ * the struct is passed in a core register like a pointer. */
++#if defined(__arm__)
++#define PS2_VA_PTR(v) ((v).__ap)
++#define PS2_VA_START_HERE(last) \
++    ({ __builtin_va_list ps2_va_; __builtin_va_start(ps2_va_, last); ps2_va_.__ap; })
++#else
++#define PS2_VA_PTR(v) (v)
+ #define PS2_VA_START_HERE(last) \
+     ({ __builtin_va_list ps2_va_; __builtin_va_start(ps2_va_, last); (void *)ps2_va_; })
++#endif
+ 
+ /* ---- Metrowerks / EE GCC extensions ---------------------------------- */
+ /* EE GCC varargs save-area builtin (sdk_format_message_003f5540.c). */
+diff --git a/port/platform/gl.h b/port/platform/gl.h
+index 68b963bc7..a6c29a289 100644
+--- a/port/platform/gl.h
++++ b/port/platform/gl.h
+@@ -106,6 +106,18 @@ PORT_GL_FUNCS(PORT_GL_DECL)
+  * glClearDepth(double). Both are wrapped here. */
+ void gl_clear_depth(float d);
+ 
++/* Tell the driver that the bound framebuffer object's depth is not needed any
++ * more, so that a tile-based GPU does not write it to memory.  Does nothing
++ * where glInvalidateFramebuffer is missing (desktop before 4.3, swgl). */
++void gl_drop_depth(void);
++
++/* Start the GPU on everything drawn so far, without waiting. */
++void gl_start_drawing(void);
++
++/* The framebuffer that stands for the window: 0, or a texture's that another
++ * thread shows (platform/present_thread.h). */
++extern GLuint gl_window_fb;
++
+ /* Load entry points for the current context (no-op on Emscripten).
+  * Returns 0 on success. is_es selects the shader header. */
+ int gl_load(int is_es);
+diff --git a/port/platform/gl_load.c b/port/platform/gl_load.c
+index fcaea529b..d625ab46f 100644
+--- a/port/platform/gl_load.c
++++ b/port/platform/gl_load.c
+@@ -4,6 +4,7 @@
+ #include "../render/swgl.h"
+ 
+ static int s_is_es = 1;
++GLuint gl_window_fb;
+ 
+ #ifndef GL_DIRECT
+ #define PORT_GL_DEF(type, name) type p_##name;
+@@ -13,6 +14,8 @@ typedef PFNGLCLEARDEPTHFPROC PFN_CLEARDEPTHF;
+ typedef void (GL_APIENTRYP PFN_CLEARDEPTH)(double);
+ static PFN_CLEARDEPTHF s_clear_depthf;
+ static PFN_CLEARDEPTH s_clear_depth;
++static PFNGLINVALIDATEFRAMEBUFFERPROC s_invalidate;
++static PFNGLFLUSHPROC s_flush;
+ #endif
+ 
+ int gl_load(int is_es)
+@@ -28,6 +31,8 @@ int gl_load(int is_es)
+     s_clear_depthf = (PFN_CLEARDEPTHF)SDL_GL_GetProcAddress("glClearDepthf");
+     if (!is_es || !s_clear_depthf)
+         s_clear_depth = (PFN_CLEARDEPTH)SDL_GL_GetProcAddress("glClearDepth");
++    s_invalidate = (PFNGLINVALIDATEFRAMEBUFFERPROC)SDL_GL_GetProcAddress("glInvalidateFramebuffer");
++    s_flush = (PFNGLFLUSHPROC)SDL_GL_GetProcAddress("glFlush");
+     return missing ? -1 : 0;
+ #else
+     return 0;
+@@ -45,6 +50,25 @@ void gl_clear_depth(float d)
+ #endif
+ }
+ 
++void gl_drop_depth(void)
++{
++    static const GLenum depth = GL_DEPTH_ATTACHMENT;
++#ifdef GL_DIRECT
++    glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &depth);
++#else
++    if (s_invalidate && !swgl_active()) s_invalidate(GL_FRAMEBUFFER, 1, &depth);
++#endif
++}
++
++void gl_start_drawing(void)
++{
++#ifdef GL_DIRECT
++    glFlush();
++#else
++    if (s_flush && !swgl_active()) s_flush();
++#endif
++}
++
+ int gl_is_es(void) { return s_is_es; }
+ 
+ const char *gl_shader_header(void)
+diff --git a/port/platform/platform_sdl.c b/port/platform/platform_sdl.c
+index ff3424f4f..c4ad01109 100644
+--- a/port/platform/platform_sdl.c
++++ b/port/platform/platform_sdl.c
+@@ -113,6 +113,10 @@ static EM_BOOL on_visibility(int type, const EmscriptenVisibilityChangeEvent *e,
+ }
+ #endif
+ 
++#ifndef __EMSCRIPTEN__
++#include "present_thread.h"
++#endif
++
+ int plat_init(const PlatConfig *cfg)
+ {
+     memset(&P, 0, sizeof P);
+@@ -173,6 +177,10 @@ int plat_init(const PlatConfig *cfg)
+     plat_set_vsync(cfg->vsync);
+     snprintf(P.gl_desc, sizeof P.gl_desc, "%s | %s | %s", is_es ? "GLES3 ctx" : "GL3.3 core ctx",
+              (const char *)glGetString(GL_VERSION), (const char *)glGetString(GL_RENDERER));
++#ifndef __EMSCRIPTEN__
++    pt_start(cfg->vsync != 0);
++    SDL_Log("window: %s", PT.on ? "shown by its own thread" : "shown by the game thread");
++#endif
+ #ifdef __EMSCRIPTEN__
+     emscripten_set_visibilitychange_callback(NULL, 0, on_visibility);
+     web_input_times_install();
+@@ -188,6 +196,9 @@ int plat_init(const PlatConfig *cfg)
+ 
+ void plat_shutdown(void)
+ {
++#ifndef __EMSCRIPTEN__
++    pt_stop();
++#endif
+     for (int i = 0; i < PLAT_MAX_PADS; i++) {
+         if (P.gc[i]) SDL_GameControllerClose(P.gc[i]);
+         if (P.js[i]) SDL_JoystickClose(P.js[i]);
+@@ -202,14 +213,68 @@ void plat_drawable_size(int *w, int *h) { SDL_GL_GetDrawableSize(P.win, w, h); }
+  * swap so the driver cannot queue further frames ahead of the display (each
+  * queued frame is a frame of input lag; RetroArch's "hard GPU sync").  The
+  * browser composites the canvas itself; there the page asks for a
+- * desynchronized (low-latency) context instead (port/web/shell.html). */
++ * desynchronized (low-latency) context instead (port/web/shell.html).
++ * Not on GLES devices: there the wait leaves the CPU idle while the GPU draws
++ * and the GPU idle while the game runs.  MVC2_GL_FINISH=0/1 (testing) decides. */
+ static int vsync_on;
+ void plat_swap(void)
+ {
+     SDL_GL_SwapWindow(P.win);
+ #ifndef __EMSCRIPTEN__
+-    if (vsync_on) glFinish();
++    static int wait = -1;
++    if (wait < 0) wait = getenv("MVC2_GL_FINISH") ? atoi(getenv("MVC2_GL_FINISH")) : !gl_is_es();
++    if (vsync_on && wait) glFinish();
++#endif
++}
++
++/* GLES drivers that wait for the GPU inside the swap (Mali on KMS) leave the
++ * CPU idle for the whole drawing time.  There the finished picture is only
++ * started (glFlush) and swapped later, while the next steps already ran:
++ * MVC2_LATE_SWAP=0 swaps at once, 1 before the step that draws, 2 after it. */
++static int late_swap = -1, swap_due;
++static double swap_ms, start_ms;   /* testing: time in the swap and in starting the GPU */
++static int swap_n;
++static void swap_due_now(void)
++{
++    if (!swap_due) return;
++    swap_due = 0;
++    double t0 = now_s();
++    plat_swap();
++    swap_ms += (now_s() - t0) * 1000.0;
++    swap_n++;
++}
++static void swap_or_start(void)
++{
++#ifndef __EMSCRIPTEN__
++    if (PT.on) {
++        double t = now_s();
++        pt_show();
++        start_ms += (now_s() - t) * 1000.0;
++        swap_ms += PT.wait_ms; /* here: the wait for a free target */
++        PT.wait_ms = 0;
++        swap_n++;
++        return;
++    }
+ #endif
++    if (late_swap < 0) late_swap = getenv("MVC2_LATE_SWAP") ? atoi(getenv("MVC2_LATE_SWAP")) : gl_is_es() ? 2 : 0;
++    swap_due = 1;
++    if (!late_swap) { swap_due_now(); return; }
++    double t0 = now_s();
++    gl_start_drawing();
++    start_ms += (now_s() - t0) * 1000.0;
++}
++static void window_begin(void)
++{
++#ifndef __EMSCRIPTEN__
++    pt_begin();
++#endif
++}
++double plat_now_ms(void) { return now_s() * 1000.0; }
++void plat_swap_times(double *swap, double *start)
++{
++    int n = swap_n ? swap_n : 1;
++    *swap = swap_ms / n; *start = start_ms / n;
++    swap_ms = start_ms = 0; swap_n = 0;
+ }
+ const char *plat_gl_description(void) { return P.gl_desc; }
+ void plat_request_quit(void) { P.quit = 1; }
+@@ -258,7 +323,8 @@ const char *plat_pad_name(int s)
+ void plat_set_vsync(int on)
+ {
+ #ifndef __EMSCRIPTEN__
+-    if (P.win) SDL_GL_SetSwapInterval(on ? 1 : 0);
++    PT.vsync = on != 0;
++    if (P.win && !PT.on) SDL_GL_SetSwapInterval(on ? 1 : 0);
+     vsync_on = on != 0;
+ #else
+     (void)on;
+@@ -568,6 +634,7 @@ static void frame_at(PlatApp *app, double now)
+         if (app->on_pause) app->on_pause(app->user, P.paused);
+         P.acc = 0;
+     }
++    if (P.paused || P.hold) swap_due_now();
+     if (P.paused) {
+         SDL_Event e;               /* keep pumping so we notice the resume */
+         while (SDL_PollEvent(&e)) handle_event(&e);
+@@ -580,8 +647,10 @@ static void frame_at(PlatApp *app, double now)
+     if (P.hold) {
+         plat_poll_input();
+         P.acc = 0;
++        window_begin();
+         app->render(app->user);
+-        plat_swap();
++        swap_or_start();
++        swap_due_now();
+         P.force_render = 0;
+         count_rates(now, 0, 1);
+ #ifndef __EMSCRIPTEN__
+@@ -613,9 +682,18 @@ static void frame_at(PlatApp *app, double now)
+         for (int i = 0; i < n; i++) {
+             plat_poll_input();     /* sampled immediately before each update */
+             P.step_last = !P.frame_skip || i == n - 1;
++            if (late_swap == 1 && P.step_last) swap_due_now();
+             double t0 = now_s();
+             app->update(app->user);
+             P.st.update_ms = P.st.update_ms * 0.9f + (float)((now_s() - t0) * 1000.0) * 0.1f;
++            {   /* testing: MVC2_SLOW_STEP=MS logs every step that took longer */
++                static double slow = -1;
++                extern double r_step_ms[4];
++                if (slow < 0) slow = getenv("MVC2_SLOW_STEP") ? atof(getenv("MVC2_SLOW_STEP")) : 0;
++                double ms = (now_s() - t0) * 1000.0;
++                if (slow > 0 && ms > slow) SDL_Log("slow step: %.1f ms, %s, conversions %.1f, programs %.1f, meshes %.1f", ms, P.step_last ? "drawn" : "not drawn", r_step_ms[0], r_step_ms[1], r_step_ms[2]);
++                memset(r_step_ms, 0, sizeof r_step_ms);
++            }
+             steps++;
+         }
+         if (n > 1 && P.frame_skip) P.rate_dropped += n - 1;
+@@ -625,10 +703,12 @@ static void frame_at(PlatApp *app, double now)
+         }
+     }
+     int present = steps > 0 || P.force_render;
++    swap_due_now(); /* the picture before this one */
+     if (present) {
+         double t0 = now_s();
++        window_begin();
+         app->render(app->user);
+-        plat_swap();
++        swap_or_start();
+         P.st.render_ms = P.st.render_ms * 0.9f + (float)((now_s() - t0) * 1000.0) * 0.1f;
+         P.force_render = 0;
+     }
+diff --git a/port/platform/present_thread.h b/port/platform/present_thread.h
+new file mode 100644
+index 000000000..5ea67c4d2
+--- /dev/null
++++ b/port/platform/present_thread.h
+@@ -0,0 +1,154 @@
++/* The window in a thread of its own (included by platform_sdl.c).
++ *
++ * On KMS the buffer swap waits for the GPU and then for the display, about 4 ms
++ * a picture on the RK3326, and everything behind it on the game's core waits
++ * too.  Here the game thread draws the finished picture into one of three
++ * window-sized textures and goes on at once; this thread, with a context that
++ * shares them, waits for the GPU, copies the picture to the window and swaps.
++ *
++ * Used on GLES with SDL's KMSDRM driver.  MVC2_PRESENT_THREAD=0 turns it off;
++ * where anything it needs is missing, the swap stays where it was. */
++#define PT_N 3
++static struct {
++    int on, quit, w, h, cur, vsync;    /* cur: the target the game thread draws into, -1 none */
++    SDL_GLContext ctx;
++    SDL_Thread *thread;
++    SDL_sem *free, *ready, *started;
++    int ok;
++    GLuint tex[PT_N], fbo[PT_N];       /* fbo: the game context's */
++    GLsync fence[PT_N];
++    int put;                           /* next target to draw into; the thread takes them in the same order */
++    PFNGLFENCESYNCPROC FenceSync;
++    PFNGLWAITSYNCPROC WaitSync;
++    PFNGLDELETESYNCPROC DeleteSync;
++    double wait_ms;                    /* testing: the game thread waited for a free target */
++    int shown;
++} PT;
++
++static int pt_main(void *u)
++{
++    GLuint fbo[PT_N];
++    int k, vs = -1, get = 0;
++    (void)u;
++    PT.ok = SDL_GL_MakeCurrent(P.win, PT.ctx) == 0;
++    if (PT.ok) {
++        glGenFramebuffers(PT_N, fbo);
++        for (k = 0; k < PT_N; k++) {
++            glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo[k]);
++            glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, PT.tex[k], 0);
++            if (glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) PT.ok = 0;
++        }
++    }
++    k = PT.ok;
++    if (!k) SDL_GL_MakeCurrent(P.win, NULL);
++    SDL_SemPost(PT.started);
++    if (!k) return 0;
++    for (;;) {
++        SDL_SemWait(PT.ready);
++        if (PT.quit) break;
++        if (vs != PT.vsync) { vs = PT.vsync; SDL_GL_SetSwapInterval(vs); }
++        PT.WaitSync(PT.fence[get], 0, GL_TIMEOUT_IGNORED);
++        PT.DeleteSync(PT.fence[get]);
++        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo[get]);
++        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
++        glBlitFramebuffer(0, 0, PT.w, PT.h, 0, 0, PT.w, PT.h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
++        SDL_GL_SwapWindow(P.win);
++        PT.shown++;
++        get = (get + 1) % PT_N;
++        SDL_SemPost(PT.free);
++    }
++    SDL_GL_MakeCurrent(P.win, NULL);
++    return 0;
++}
++
++/* Called with the game's context current on the window. */
++static void pt_start(int vsync)
++{
++    typedef void *(*GetDisplay)(void);
++    typedef unsigned (*MakeCurrent)(void *dpy, void *draw, void *read, void *ctx);
++    typedef void *(*GetContext)(void);
++    const char *e = getenv("MVC2_PRESENT_THREAD"), *drv = SDL_GetCurrentVideoDriver();
++    GetDisplay get_display = (GetDisplay)SDL_GL_GetProcAddress("eglGetCurrentDisplay");
++    GetContext get_context = (GetContext)SDL_GL_GetProcAddress("eglGetCurrentContext");
++    MakeCurrent make_current = (MakeCurrent)SDL_GL_GetProcAddress("eglMakeCurrent");
++    void *dpy, *game;
++    int k;
++    PT.cur = -1;
++    if (e ? !atoi(e) : !(drv && !SDL_strcasecmp(drv, "kmsdrm"))) return;
++    if (!gl_is_es() || swgl_active() || !get_display || !get_context || !make_current) return;
++    PT.FenceSync = (PFNGLFENCESYNCPROC)SDL_GL_GetProcAddress("glFenceSync");
++    PT.WaitSync = (PFNGLWAITSYNCPROC)SDL_GL_GetProcAddress("glWaitSync");
++    PT.DeleteSync = (PFNGLDELETESYNCPROC)SDL_GL_GetProcAddress("glDeleteSync");
++    if (!PT.FenceSync || !PT.WaitSync || !PT.DeleteSync) return;
++    dpy = get_display();
++    game = get_context();
++    SDL_GL_GetDrawableSize(P.win, &PT.w, &PT.h);
++    PT.vsync = vsync;
++    SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1);
++    PT.ctx = SDL_GL_CreateContext(P.win); /* current now, on the window */
++    SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 0);
++    if (!PT.ctx) { SDL_GL_MakeCurrent(P.win, P.ctx); return; }
++    if (!make_current(dpy, NULL, NULL, game)) { /* the game's context, without a window */
++        SDL_GL_MakeCurrent(P.win, P.ctx);
++        SDL_GL_DeleteContext(PT.ctx);
++        return;
++    }
++    glGenTextures(PT_N, PT.tex);
++    glGenFramebuffers(PT_N, PT.fbo);
++    for (k = 0; k < PT_N; k++) {
++        glBindTexture(GL_TEXTURE_2D, PT.tex[k]);
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, PT.w, PT.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++        glBindFramebuffer(GL_FRAMEBUFFER, PT.fbo[k]);
++        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, PT.tex[k], 0);
++    }
++    glBindTexture(GL_TEXTURE_2D, 0);
++    PT.free = SDL_CreateSemaphore(PT_N);
++    PT.ready = SDL_CreateSemaphore(0);
++    PT.started = SDL_CreateSemaphore(0);
++    gl_start_drawing(); /* the other context has to see the textures */
++    PT.thread = SDL_CreateThread(pt_main, "present", NULL);
++    if (PT.thread) SDL_SemWait(PT.started);
++    if (!PT.thread || !PT.ok) { /* back to one thread */
++        if (PT.thread) SDL_WaitThread(PT.thread, NULL);
++        PT.thread = NULL;
++        SDL_GL_MakeCurrent(P.win, NULL);
++        SDL_GL_MakeCurrent(P.win, P.ctx);
++        SDL_GL_DeleteContext(PT.ctx);
++        return;
++    }
++    PT.on = 1;
++}
++
++/* Before the picture for the window is drawn: gl_window_fb is where it goes. */
++static void pt_begin(void)
++{
++    if (!PT.on || PT.cur >= 0) return;
++    double t0 = now_s();
++    SDL_SemWait(PT.free);
++    PT.wait_ms += (now_s() - t0) * 1000.0;
++    PT.cur = PT.put;
++    PT.put = (PT.put + 1) % PT_N;
++    gl_window_fb = PT.fbo[PT.cur];
++}
++
++static void pt_show(void)
++{
++    if (PT.cur < 0) return;
++    PT.fence[PT.cur] = PT.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
++    gl_start_drawing();
++    PT.cur = -1;
++    SDL_SemPost(PT.ready);
++}
++
++static void pt_stop(void)
++{
++    if (!PT.on) return;
++    PT.on = 0;
++    for (int k = PT.cur >= 0 ? 1 : 0; k < PT_N; k++) SDL_SemWait(PT.free); /* everything handed over is shown */
++    PT.quit = 1;
++    SDL_SemPost(PT.ready);
++    SDL_WaitThread(PT.thread, NULL);
++    SDL_GL_DeleteContext(PT.ctx);
++}
+diff --git a/port/render/r_char.c b/port/render/r_char.c
+index d5422ff0e..1708fdf72 100644
+--- a/port/render/r_char.c
++++ b/port/render/r_char.c
+@@ -221,6 +221,7 @@ int fl_char_draw(FlCharBank *b, int f, const float m[16], uint32_t argb, int pal
+         int mode, pal_unused;
+         GLuint gl = r_tex_gl(b->pages[t->page], &mode, &pal_unused);
+         r_use(gl, RM_INDEX);
++        r_use_pal(b->pal_row); /* the bank's 16 rows are one atlas page */
+         float u0 = (float)t->x / PAGE, v0 = (float)t->y / PAGE;
+         float u1 = (float)(t->x + t->w8 * 8) / PAGE, v1 = (float)(t->y + t->h8 * 8) / PAGE;
+         if (r.flags & 0x8000) { float s = u0; u0 = u1; u1 = s; }
+diff --git a/port/render/r_gl.c b/port/render/r_gl.c
+index 1b4b779a5..929b854c0 100644
+--- a/port/render/r_gl.c
++++ b/port/render/r_gl.c
+@@ -11,14 +11,25 @@
+ #define MAX_PAL 4096
+ #define MAX_VERTS 65536
+ 
+-typedef struct TexRec { GLuint gl; int w, h, fmt, used; int linear, clamp; } TexRec;
++/* amin / idx_used: what r_tex_alpha_min needs, kept conservative (a partial
++ * update only lowers amin and adds indices) */
++typedef struct TexRec { GLuint gl; int w, h, fmt, used; int linear, clamp; uint8_t amin; uint32_t idx_used[8];
++    /* r_tex_direct: an index texture with its colours put in, for filtering in hardware */
++    uint8_t *idx;          /* CPU copy of the indices */
++    uint32_t idx_gen;      /* changes with the texels */
++    GLuint rgba_gl; int rgba_row; uint32_t rgba_idx_gen, rgba_pal_gen; /* what rgba_gl was made from */
++    int seen_row, seen, need; uint32_t seen_idx_gen, seen_pal_gen, seen_pic; /* pictures in a row it was used unchanged; how many it needs */
++} TexRec;
+ typedef struct PalRec { int row, ncolors, used; } PalRec;
+ 
+ static struct {
+     GLuint prog, vao, vbo;
+     GLint u_view, u_mode, u_linear, u_clamp, u_tex, u_pal;
+-    GLuint pal_tex;
++    GLuint pal_tex[R_PAL_PAGES]; int cur_pal_page;
+     uint8_t pal_row_used[R_PAL_ROWS]; /* palette atlas rows in use (row 0 reserved) */
++    uint8_t pal_alpha[R_PAL_ROWS][256]; /* the atlas alphas, CPU side (r_tex_alpha_min) */
++    uint8_t pal_rgba[R_PAL_ROWS][256][4]; /* the atlas, CPU side (r_tex_direct) */
++    uint32_t pal_gen[R_PAL_ROWS];         /* changes with a row's colours */
+     GLuint canvas_fbo, canvas_tex, canvas_depth;
+     GLuint sharp_fbo, sharp_tex; int sharp_w, sharp_h;
+     GLuint white_tex;
+@@ -61,6 +72,29 @@ static struct {
+     int drawn;             /* something was drawn since the last clear */
+     int disp_w, disp_h;    /* the part of the canvas the display shows (fl_set_display), from the top left */
+ } R;
++static size_t direct_texels; /* r_tex_direct: converted since the last picture */
++static uint32_t direct_pic = 1; /* pictures shown */
++
++/* Filter and wrap of the bound texture `tex`, sent only when they change (by GL name) */
++#define TP_NAMES 16384
++static uint8_t tex_param[TP_NAMES]; /* 0 unknown, else 1 + linear + 2 * clamp; forgotten when the name is deleted */
++void r_tex_params(GLuint tex, GLint filter, GLint wrap)
++{
++    uint8_t want = (uint8_t)(1 + (filter == GL_LINEAR) + 2 * (wrap == GL_CLAMP_TO_EDGE));
++    if (tex < TP_NAMES) {
++        if (tex_param[tex] == want) return;
++        tex_param[tex] = want;
++    }
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap);
++}
++static void tex_delete(GLuint *t)
++{
++    if (*t < TP_NAMES) tex_param[*t] = 0;
++    glDeleteTextures(1, t);
++}
+ 
+ /* ---------------- shaders ---------------- */
+ static const char *k_vs =
+@@ -92,9 +126,10 @@ static const char *k_fs =
+     "out vec4 o_col;\n"
+     "vec4 lut(ivec2 t, ivec2 sz) {\n"
+     "  if (u_clamp == 1) t = clamp(t, ivec2(0), sz - 1);\n"
+-    "  else t = ((t % sz) + sz) % sz;\n"
++    "  else if (((sz.x & (sz.x - 1)) | (sz.y & (sz.y - 1))) == 0) t &= sz - 1; /* power of two (every PS2 texture): */\n"
++    "  else t = ((t % sz) + sz) % sz;  /* the same wrap without an integer divide, which Mali does slowly */\n"
+     "  int i = int(texelFetch(u_tex, t, 0).r * 255.0 + 0.5);\n"
+-    "  return texelFetch(u_pal, ivec2(i, int(v_pal)), 0);\n"
++    "  return texelFetch(u_pal, ivec2(i, int(v_pal) & 15), 0); /* R_PAL_PAGE rows a page */\n"
+     "}\n"
+     "void main() {\n"
+     "  vec4 t = vec4(1.0);\n"
+@@ -150,7 +185,7 @@ static int make_canvas(void)
+     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, R.canvas_tex, 0);
+     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, R.canvas_depth);
+     GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
++    glBindFramebuffer(GL_FRAMEBUFFER, gl_window_fb);
+     if (st != GL_FRAMEBUFFER_COMPLETE) {
+         fprintf(stderr, "canvas FBO incomplete 0x%x\n", st);
+         return -1;
+@@ -163,6 +198,7 @@ static int make_present(void);
+ int r_init(void)
+ {
+     memset(&R, 0, sizeof R);
++    memset(tex_param, 0, sizeof tex_param);
+     R.sprite_filter = -1;
+     GLuint vs = compile(GL_VERTEX_SHADER, k_vs), fs = compile(GL_FRAGMENT_SHADER, k_fs);
+     if (!vs || !fs) return -1;
+@@ -210,13 +246,20 @@ int r_init(void)
+ 
+     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+     glPixelStorei(GL_PACK_ALIGNMENT, 1);
+-    /* palette atlas: 256 colours x R_PAL_ROWS rows, RGBA8, fetched with texelFetch */
+-    glGenTextures(1, &R.pal_tex);
++    /* palette atlas: 256 colours x R_PAL_ROWS rows, RGBA8, fetched with
++     * texelFetch, in pages of R_PAL_PAGE rows (r_internal.h) */
++    glGenTextures(R_PAL_PAGES, R.pal_tex);
+     glActiveTexture(GL_TEXTURE1);
+-    glBindTexture(GL_TEXTURE_2D, R.pal_tex);
+-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 256, R_PAL_ROWS, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++    {
++        static const uint8_t zero[256 * 4 * R_PAL_PAGE];
++        for (int pg = 0; pg < R_PAL_PAGES; pg++) {
++            glBindTexture(GL_TEXTURE_2D, R.pal_tex[pg]);
++            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 256, R_PAL_PAGE, 0, GL_RGBA, GL_UNSIGNED_BYTE, zero);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++        }
++    }
++    R.cur_pal_page = 0;
+     glActiveTexture(GL_TEXTURE0);
+     memset(R.pal_row_used, 0, sizeof R.pal_row_used);
+     R.pal_row_used[0] = 1; /* row 0 stays black/transparent */
+@@ -246,7 +289,7 @@ void r_shutdown(void)
+ {
+     r_mesh_shutdown();
+     for (int i = 0; i < MAX_TEX; i++)
+-        if (R.tex[i].used) glDeleteTextures(1, &R.tex[i].gl);
++        if (R.tex[i].used) tex_delete(&R.tex[i].gl);
+ }
+ 
+ /* ---------------- GL state application ---------------- */
+@@ -324,10 +367,23 @@ void r_set_discard(int on) { r_flush(); R.discard = on != 0; }
+ int r_discarding(void) { return R.discard && !R.in_overlay; }
+ void r_set_sprite_filter(int f) { R.sprite_filter = f; }
+ 
++void r_stream_verts(GLsizeiptr size, const void *data)
++{
++    static int old = -1;
++    if (old < 0) old = getenv("MVC2_OLD_STREAM") != NULL;
++    if (old) glBufferSubData(GL_ARRAY_BUFFER, 0, size, data);
++    else glBufferData(GL_ARRAY_BUFFER, size, data, GL_STREAM_DRAW);
++}
++
+ void r_flush(void)
+ {
+     if (!R.nverts) return;
+     if (R.discard && !R.in_overlay) { R.nverts = 0; return; }
++    {
++        static int skip = -1; /* testing: MVC2_SKIP_2D=1 leaves the 2D out, to time the rest */
++        if (skip < 0) skip = getenv("MVC2_SKIP_2D") != NULL;
++        if (skip && !R.in_overlay) { R.nverts = 0; return; }
++    }
+     r_canvas_bind();
+     glUseProgram(R.prog);
+     glBindVertexArray(R.vao);
+@@ -338,19 +394,16 @@ void r_flush(void)
+     glUniform1i(R.u_linear, linear);
+     glUniform1i(R.u_clamp, clamp);
+     glActiveTexture(GL_TEXTURE1);
+-    glBindTexture(GL_TEXTURE_2D, R.pal_tex);
++    glBindTexture(GL_TEXTURE_2D, R.pal_tex[R.cur_pal_page]);
+     glActiveTexture(GL_TEXTURE0);
+     glBindTexture(GL_TEXTURE_2D, R.cur_tex);
+     if (R.cur_mode == RM_RGBA) {
+         GLint f = linear ? GL_LINEAR : GL_NEAREST, wr = clamp ? GL_CLAMP_TO_EDGE : GL_REPEAT;
+-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, f);
+-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, f);
+-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wr);
+-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wr);
++        r_tex_params(R.cur_tex, f, wr);
+     }
+     apply_blend_depth();
+     glBindBuffer(GL_ARRAY_BUFFER, R.vbo);
+-    glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)(sizeof(RVtx) * R.nverts), R.verts);
++    r_stream_verts((GLsizeiptr)(sizeof(RVtx) * R.nverts), R.verts);
+     glDrawArrays(GL_TRIANGLES, 0, R.nverts);
+     R.draws++;
+     R.frame_verts += R.nverts;
+@@ -635,7 +688,6 @@ void r_fog_params(float *near_10, float *far_11) { *near_10 = R.fog_a; *far_11 =
+ void r_viewport(int vi[4], float vf[2]) { memcpy(vi, R.vp_i, 16); memcpy(vf, R.vp_f, 8); }
+ const uint8_t *r_material_slot(int i) { return R.materials[i]; }
+ const uint8_t *r_light(int i) { return R.lights[i]; }
+-GLuint r_pal_texture(void) { return R.pal_tex; }
+ GLuint r_white_texture(void) { return R.white_tex; }
+ void r_count_draw(int verts) { R.draws++; R.frame_verts += verts; }
+ void r_apply_state(void) { apply_blend_depth(); }
+@@ -836,10 +888,18 @@ void fl_get_display(int *w, int *h)
+ void r_present_ex(int W, int H, const RPresent *p)
+ {
+     r_flush();
++    direct_texels = 0;
++    direct_pic++;
+     int x, y, w, h;
+     r_present_rect(W, H, p, &x, &y, &w, &h);
++    {
++        /* the picture is finished (flipped) and the next draw clears it: its depth is done with */
++        static int keep = -1; /* testing: MVC2_KEEP_DEPTH=1 */
++        if (keep < 0) keep = getenv("MVC2_KEEP_DEPTH") != NULL;
++        if (!keep && R.canvas_bound && R.clear_pending) gl_drop_depth();
++    }
+     R.canvas_bound = 0;
+-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
++    glBindFramebuffer(GL_FRAMEBUFFER, gl_window_fb);
+     glDisable(GL_SCISSOR_TEST);
+     glDisable(GL_BLEND);
+     glDisable(GL_DEPTH_TEST);
+@@ -911,7 +971,7 @@ int r_read_window(int W, int H, uint8_t *rgba)
+ {
+     r_flush();
+     R.canvas_bound = 0;
+-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
++    glBindFramebuffer(GL_FRAMEBUFFER, gl_window_fb);
+     uint8_t *tmp = (uint8_t *)malloc((size_t)W * H * 4);
+     glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
+     for (int y = 0; y < H; y++)
+@@ -939,8 +999,9 @@ int r_read_canvas(uint8_t *rgba)
+  * A reused row is safe for draws already batched: r_pal_write flushes first. */
+ int r_pal_alloc_rows(int n)
+ {
+-    if (n <= 0 || n > R_PAL_ROWS) return -1;
++    if (n <= 0 || n > R_PAL_PAGE) return -1; /* a run never crosses a page: one draw binds one page */
+     for (int r = 1, run = 0; r < R_PAL_ROWS; r++) {
++        if (r % R_PAL_PAGE == 0) run = 0;
+         run = R.pal_row_used[r] ? 0 : run + 1;
+         if (run == n) {
+             int first = r - n + 1;
+@@ -959,13 +1020,30 @@ void r_pal_free_rows(int row, int n)
+ 
+ void r_pal_write(int row, int first, int n, const uint8_t *rgba)
+ {
++    if (row < 0 || row >= R_PAL_ROWS) return;
++    for (int k = 0; k < n && first + k < 256; k++) R.pal_alpha[row][first + k] = rgba[4 * k + 3];
++    if (n > 0 && first >= 0 && first < 256) {
++        size_t sz = (size_t)(first + n > 256 ? 256 - first : n) * 4;
++        if (memcmp(R.pal_rgba[row][first], rgba, sz)) { memcpy(R.pal_rgba[row][first], rgba, sz); R.pal_gen[row]++; }
++    }
+     r_flush();
+     glActiveTexture(GL_TEXTURE1);
+-    glBindTexture(GL_TEXTURE_2D, R.pal_tex);
+-    glTexSubImage2D(GL_TEXTURE_2D, 0, first, row, n, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
++    glBindTexture(GL_TEXTURE_2D, R.pal_tex[row / R_PAL_PAGE]);
++    glTexSubImage2D(GL_TEXTURE_2D, 0, first, row % R_PAL_PAGE, n, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+     glActiveTexture(GL_TEXTURE0);
+ }
+ 
++GLuint r_pal_texture(int row) { return R.pal_tex[row >= 0 && row < R_PAL_ROWS ? row / R_PAL_PAGE : 0]; }
++
++void r_use_pal(int row)
++{
++    int pg = row >= 0 && row < R_PAL_ROWS ? row / R_PAL_PAGE : 0;
++    if (pg != R.cur_pal_page) {
++        r_flush();
++        R.cur_pal_page = pg;
++    }
++}
++
+ uint32_t fl_pal_create(int ncolors, const uint8_t *rgba)
+ {
+     for (int i = 0; i < MAX_PAL; i++) {
+@@ -989,6 +1067,116 @@ void fl_pal_update(uint32_t handle, int first, int n, const uint8_t *rgba)
+ }
+ 
+ /* ---------------- textures ---------------- */
++static void tex_stats(TexRec *t, int fmt, const void *pixels, int n, int reset)
++{
++    const uint8_t *p = (const uint8_t *)pixels;
++    if (reset) { t->amin = 255; memset(t->idx_used, 0, sizeof t->idx_used); }
++    if (!p) { t->amin = 0; memset(t->idx_used, 0xFF, sizeof t->idx_used); return; } /* undefined contents */
++    if (fmt == FL_TEX_IDX4 || fmt == FL_TEX_IDX8) {
++        for (int k = 0; k < n; k++) t->idx_used[p[k] >> 5] |= 1u << (p[k] & 31);
++    } else {
++        uint8_t m = t->amin;
++        for (int k = 0; k < n; k++) if (p[4 * k + 3] < m) m = p[4 * k + 3];
++        t->amin = m;
++    }
++}
++
++static int tex_indexed(const TexRec *t) { return t->fmt == FL_TEX_IDX4 || t->fmt == FL_TEX_IDX8; }
++
++static void tex_keep_idx(TexRec *t, int x, int y, int w, int h, const void *pixels)
++{
++    if (!tex_indexed(t)) return;
++    t->idx_gen++;
++    if (!t->idx) t->idx = (uint8_t *)calloc(1, (size_t)t->w * t->h);
++    if (!t->idx || !pixels || x < 0 || y < 0 || x + w > t->w || y + h > t->h) return;
++    for (int k = 0; k < h; k++) memcpy(t->idx + (size_t)(y + k) * t->w + x, (const uint8_t *)pixels + (size_t)k * w, (size_t)w);
++}
++
++static void tex_free_direct(TexRec *t)
++{
++    free(t->idx);
++    t->idx = NULL;
++    if (t->rgba_gl) tex_delete(&t->rgba_gl);
++    t->rgba_gl = 0;
++}
++
++/* Bilinear filtering of an index texture costs the shader eight fetches a
++ * pixel.  A texture whose texels and colours stay the same is therefore
++ * turned into an RGBA one, which the GPU filters itself with one fetch.
++ * 0: not (yet), use the index path (colour cycling, a palette that keeps
++ * changing).  The hardware's weights have 8 bits, so a pixel can differ by a
++ * rounding step.  MVC2_NO_DIRECT=1 (testing): never. */
++int r_direct_off(void)
++{
++    static int off = -1;
++    if (off < 0) off = !gl_is_es() || getenv("MVC2_NO_DIRECT") != NULL;
++    return off;
++}
++GLuint r_tex_direct(uint32_t handle, int row)
++{
++    int off = r_direct_off();
++    int i = (int)(handle & 0xFFFF) - 1;
++    if (off || i < 0 || i >= MAX_TEX || !R.tex[i].used || row < 0 || row >= R_PAL_ROWS) return 0;
++    TexRec *t = &R.tex[i];
++    if (!tex_indexed(t) || !t->idx) return 0;
++    if (t->rgba_gl && t->rgba_row == row && t->rgba_idx_gen == t->idx_gen && t->rgba_pal_gen == R.pal_gen[row]) return t->rgba_gl;
++    if (t->seen_row != row || t->seen_idx_gen != t->idx_gen || t->seen_pal_gen != R.pal_gen[row]) {
++        t->seen_row = row; t->seen_idx_gen = t->idx_gen; t->seen_pal_gen = R.pal_gen[row]; t->seen = 0;
++    }
++    if (t->seen_pic != direct_pic) { t->seen_pic = direct_pic; t->seen++; }
++    /* each time the colours changed after all, wait longer: 4, 32, 256 ... pictures */
++    if (!t->need) t->need = 4;
++    if (t->seen < t->need) return 0;
++    size_t n = (size_t)t->w * t->h;
++    static size_t budget;
++    if (!budget) budget = (getenv("MVC2_DIRECT_BUDGET") ? (size_t)atoi(getenv("MVC2_DIRECT_BUDGET")) : 128) * 1024;
++    if (direct_texels > 0 && direct_texels + n > budget) return 0; /* a new stage: a few textures a picture */
++    direct_texels += n;
++    uint32_t *px = (uint32_t *)malloc(n * 4), pal[256];
++    if (!px) return 0;
++    extern double plat_now_ms(void);
++    extern double r_step_ms[4];
++    double t0 = plat_now_ms();
++    memcpy(pal, R.pal_rgba[row], sizeof pal);
++    for (size_t k = 0; k < n; k++) px[k] = pal[t->idx[k]];
++    int fresh = !t->rgba_gl;
++    if (fresh) glGenTextures(1, &t->rgba_gl);
++    glActiveTexture(GL_TEXTURE0);
++    glBindTexture(GL_TEXTURE_2D, t->rgba_gl);
++    if (fresh) glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, t->w, t->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
++    else glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, t->w, t->h, GL_RGBA, GL_UNSIGNED_BYTE, px);
++    glBindTexture(GL_TEXTURE_2D, R.cur_tex);
++    free(px);
++    if (t->need < 2048) t->need *= 8;
++    t->rgba_row = row; t->rgba_idx_gen = t->idx_gen; t->rgba_pal_gen = R.pal_gen[row];
++    extern long r_direct_made;
++    r_direct_made++;
++    r_step_ms[0] += plat_now_ms() - t0;
++    return t->rgba_gl;
++}
++double r_step_ms[4]; /* testing (MVC2_SLOW_STEP): conversions, programs, mesh buffers, ms in this step */
++long r_direct_made; /* testing (MVC2_STATS_LOG) */
++
++/* The lowest alpha (0..1) a fetch from texture `handle` with palette row
++ * `pal_row` can return: of the texels for an RGBA texture, of the palette
++ * entries the texels use for an index texture.  Filtering mixes texels with
++ * weights that sum to one, so a filtered fetch is never lower. */
++float r_tex_alpha_min(uint32_t handle, int pal_row)
++{
++    int i = (int)(handle & 0xFFFF) - 1;
++    if (i < 0 || i >= MAX_TEX || !R.tex[i].used) return 1.f; /* white texture */
++    TexRec *t = &R.tex[i];
++    if (t->fmt != FL_TEX_IDX4 && t->fmt != FL_TEX_IDX8) return t->amin / 255.f;
++    if (pal_row < 0 || pal_row >= R_PAL_ROWS) return 0.f;
++    int m = 255;
++    for (int w = 0; w < 8; w++)
++        for (uint32_t b = t->idx_used[w]; b; b &= b - 1) {
++            int a = R.pal_alpha[pal_row][w * 32 + __builtin_ctz(b)];
++            if (a < m) m = a;
++        }
++    return m / 255.f;
++}
++
+ uint32_t fl_tex_create(int w, int h, int fmt, const void *pixels)
+ {
+     for (int i = 0; i < MAX_TEX; i++) {
+@@ -999,6 +1187,8 @@ uint32_t fl_tex_create(int w, int h, int fmt, const void *pixels)
+         t->w = w;
+         t->h = h;
+         t->fmt = fmt;
++        tex_stats(t, fmt, pixels, w * h, 1);
++        tex_keep_idx(t, 0, 0, w, h, pixels);
+         r_flush();
+         glGenTextures(1, &t->gl);
+         glBindTexture(GL_TEXTURE_2D, t->gl);
+@@ -1027,8 +1217,9 @@ int fl_tex_define(uint32_t handle, int w, int h, int fmt, const void *pixels)
+     if (!t->used || t->w != w || t->h != h || t->fmt != fmt) {
+         if (t->used && t->gl) {
+             if (R.cur_tex == t->gl) R.cur_tex = R.white_tex;
+-            glDeleteTextures(1, &t->gl);
++            tex_delete(&t->gl);
+         }
++        tex_free_direct(t);
+         memset(t, 0, sizeof *t);
+         t->used = 1;
+         t->w = w;
+@@ -1051,6 +1242,8 @@ int fl_tex_define(uint32_t handle, int w, int h, int fmt, const void *pixels)
+         else
+             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+     }
++    tex_stats(t, fmt, pixels, w * h, 1);
++    tex_keep_idx(t, 0, 0, w, h, pixels);
+     glBindTexture(GL_TEXTURE_2D, R.cur_tex);
+     return 0;
+ }
+@@ -1083,6 +1276,8 @@ void fl_tex_update(uint32_t handle, int x, int y, int w, int h, const void *pixe
+     int i = (int)(handle & 0xFFFF) - 1;
+     if (i < 0 || i >= MAX_TEX || !R.tex[i].used) return;
+     TexRec *t = &R.tex[i];
++    tex_stats(t, t->fmt, pixels, w * h, 0);
++    tex_keep_idx(t, x, y, w, h, pixels);
+     r_flush();
+     glBindTexture(GL_TEXTURE_2D, t->gl);
+     if (t->fmt == FL_TEX_IDX4 || t->fmt == FL_TEX_IDX8)
+@@ -1098,7 +1293,8 @@ void fl_tex_release(uint32_t handle)
+     r_flush();
+     if (i >= 0 && i < MAX_TEX && R.tex[i].used) {
+         if (R.cur_tex == R.tex[i].gl) R.cur_tex = R.white_tex;
+-        glDeleteTextures(1, &R.tex[i].gl);
++        tex_delete(&R.tex[i].gl);
++        tex_free_direct(&R.tex[i]);
+         R.tex[i].used = 0;
+     }
+     if (p >= 0 && p < MAX_PAL && R.pal[p].used) {
+@@ -1152,6 +1348,7 @@ static int bind_current(int *pal_row)
+     GLuint gl = r_tex_gl(R.cur_texture, &mode, pal_row);
+     if (!gl) return 0;
+     r_use(gl, mode);
++    if (mode == RM_INDEX) r_use_pal(*pal_row);
+     return 1;
+ }
+ 
+@@ -1262,7 +1459,7 @@ void r_overlay_begin(int w, int h)
+     r_flush();
+     R.in_overlay = 1;
+     R.canvas_bound = 0;
+-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
++    glBindFramebuffer(GL_FRAMEBUFFER, gl_window_fb);
+     glViewport(0, 0, w, h);
+     glDisable(GL_SCISSOR_TEST);
+     R.view_w = w;
+diff --git a/port/render/r_internal.h b/port/render/r_internal.h
+index 5d53b0f74..dfd32c63d 100644
+--- a/port/render/r_internal.h
++++ b/port/render/r_internal.h
+@@ -11,6 +11,11 @@ typedef struct RVtx {
+     float pal;          /* palette atlas row for indexed textures */
+ } RVtx;
+ 
++/* Fill the bound array buffer with new vertices.  A buffer the GPU still reads
++ * gets new storage of just this size: glBufferSubData would make a tile-based
++ * driver copy the whole buffer first.  MVC2_OLD_STREAM=1 (testing): the old way. */
++void r_stream_verts(GLsizeiptr size, const void *data);
++
+ enum { RM_FLAT = 0, RM_RGBA = 1, RM_INDEX = 2 };
+ 
+ /* Select texture/mode for the next vertices (flushes on change). */
+@@ -28,6 +33,10 @@ int r_pal_alloc_rows(int nrows);
+ void r_pal_free_rows(int row, int nrows);
+ void r_pal_write(int row, int first, int n, const uint8_t *rgba);
+ GLuint r_tex_gl(uint32_t handle, int *mode, int *pal_row);
++void r_tex_params(GLuint tex, GLint filter, GLint wrap); /* of the bound texture */
++int r_direct_off(void);
++GLuint r_tex_direct(uint32_t handle, int pal_row);  /* RGBA copy of an index texture for hardware filtering, or 0 */
++float r_tex_alpha_min(uint32_t handle, int pal_row); /* lowest alpha a fetch can return, 0..1 */
+ int r_texture_filter_linear(void);
+ int r_discarding(void);              /* r_set_discard: drop draws this step */
+ float r_depth_of(float z);           /* game z in [-1, 1] -> NDC depth */
+@@ -35,6 +44,14 @@ float r_snap_x(float x);              /* origin + integer truncation, as fptosi
+ float r_snap_y(float y);
+ 
+ #define R_PAL_ROWS 1024
++/* The atlas is split into pages of R_PAL_PAGE rows, one small texture each:
++ * a palette written while earlier draws of the frame still read its texture
++ * makes tile-based drivers (Mali) copy that whole texture first, and with
++ * one 1 MB atlas a palette-cycling effect (Dhalsim's Yoga Flame, 8 writes a
++ * step) cost 5 ms a step on the R36's Cortex-A35.  A shader fetches row
++ * (row & (R_PAL_PAGE - 1)) of the page bound for the draw. */
++#define R_PAL_PAGE 16
++#define R_PAL_PAGES (R_PAL_ROWS / R_PAL_PAGE)
+ 
+ /* ---- state the mesh path (r_mesh.c) reads from r_gl.c ---- */
+ const float *r_matrix(int id);          /* 0x16 view, 0x17 projection, 0x19.. slots (row-major, v' = v * M) */
+@@ -47,7 +64,8 @@ void r_fog_params(float *near_10, float *far_11); /* 0x10 / 0x11 */
+ void r_viewport(int vi[4], float vf[2]);/* 0x18 */
+ const uint8_t *r_material_slot(int i);  /* 0x39 + i, 76 bytes */
+ const uint8_t *r_light(int i);          /* 0x59 + i, 100 bytes */
+-GLuint r_pal_texture(void);
++GLuint r_pal_texture(int row); /* the page texture that holds atlas row `row` */
++void r_use_pal(int row);      /* batch key: the page of the rows the next vertices use */
+ GLuint r_white_texture(void);
+ void r_count_draw(int verts);
+ void r_apply_state(void);               /* blend + depth from the fl state */
+diff --git a/port/render/r_mesh.c b/port/render/r_mesh.c
+index 9566a1daf..867b5b81f 100644
+--- a/port/render/r_mesh.c
++++ b/port/render/r_mesh.c
+@@ -140,7 +140,8 @@ typedef struct MMesh {
+     int textured;
+     GLuint vao, vbo, ibo;
+     int nverts, nidx;
+-    float bmin[3], bmax[3]; /* vertex bounds (tools) */
++    float bmin[3], bmax[3]; /* vertex bounds (tools, and the MV_ADC test) */
++    float amin;             /* lowest vertex colour alpha (the MV_ATEST test) */
+     MRange *range;
+     int nrange;
+     MVtx *cpu;              /* clay meshes: CPU copy of the VBO (vertex writes, fl_clay_vertices) */
+@@ -149,6 +150,19 @@ typedef struct MMesh {
+ 
+ typedef struct MNode { int child, sibling, mesh; float local[16]; } MNode;
+ 
++static void mesh_bounds(MMesh *me, const MVtx *v, int nv)
++{
++    for (int k = 0; k < 3; k++) { me->bmin[k] = 1e30f; me->bmax[k] = -1e30f; }
++    me->amin = nv > 0 ? 1e30f : 0.f;
++    for (int i = 0; i < nv; i++) {
++        for (int k = 0; k < 3; k++) {
++            if (v[i].pos[k] < me->bmin[k]) me->bmin[k] = v[i].pos[k];
++            if (v[i].pos[k] > me->bmax[k]) me->bmax[k] = v[i].pos[k];
++        }
++        if (v[i].col[3] < me->amin) me->amin = v[i].col[3];
++    }
++}
++
+ #define MAX_CLAY_MESH 0x402
+ struct FlModel {
+     int keep_cpu;           /* the clay model: keep a CPU copy of each vertex buffer */
+@@ -157,10 +171,23 @@ struct FlModel {
+     int *root; int nroot;
+ };
+ 
+-static struct {
+-    GLuint prog;
++/* One program per pair of fragment discards (MV_ADC: the trivial reject,
++ * MV_ATEST: the alpha test).  A shader that can discard keeps Mali from
++ * dropping hidden fragments early, so every layer of a stage was shaded:
++ * a draw uses the variant without a discard when that discard provably
++ * cannot fire (fl_mesh_draw), and the picture is the same.
++ * MV_DIRECT: every texture of the mesh is RGBA (r_tex_direct or the game's own)
++ * and filtered; MV_FOG goes with it, for the meshes that have fog. */
++enum { MV_ADC = 1, MV_ATEST = 2, MV_DIRECT = 4, MV_FOG = 8, MV_N = 16 };
++#define U_LOCS 64
++typedef struct MLoc {
+     GLint u_mvp, u_vp, u_vpz, u_flags, u_cscale, u_lclamp, u_mod, u_matcol, u_uv0, u_uv1, u_uv3, u_fog,
+         u_fogcol, u_ldir, u_lcol, u_lamb, u_mode, u_linear, u_clamp, u_tex, u_pal, u_palrow, u_clipm, u_adc;
++} MLoc;
++static struct {
++    GLuint prog, progs[MV_N];
++    MLoc loc[MV_N], *L;   /* L: the locations of `prog`, the program of the current draw */
++    struct UVal { float v[16]; int set; } uval[MV_N][U_LOCS], *uv; /* what each program's uniforms hold */
+     float clipm[16]; /* D_0061BDE0: the VU1 programs' clip matrix (projection with the guard band) */
+     int have_clipm;
+     int ok;
+@@ -231,9 +258,10 @@ static const char *k_mfs =
+     "out vec4 o_col;\n"
+     "vec4 lut(ivec2 t, ivec2 sz) {\n"
+     "  if (u_clamp == 1) t = clamp(t, ivec2(0), sz - 1);\n"
+-    "  else t = ((t % sz) + sz) % sz;\n"
++    "  else if (((sz.x & (sz.x - 1)) | (sz.y & (sz.y - 1))) == 0) t &= sz - 1; /* power of two (every PS2 texture): */\n"
++    "  else t = ((t % sz) + sz) % sz;  /* the same wrap without an integer divide, which Mali does slowly */\n"
+     "  int i = int(texelFetch(u_tex, t, 0).r * 255.0 + 0.5);\n"
+-    "  return texelFetch(u_pal, ivec2(i, int(u_palrow)), 0);\n"
++    "  return texelFetch(u_pal, ivec2(i, int(u_palrow) & 15), 0); /* R_PAL_PAGE rows a page */\n"
+     "}\n"
+     "void main() {\n"
+     "  if (v_adc > 0.0) discard;  /* ADC: the GS does not draw this triangle */\n"
+@@ -265,6 +293,31 @@ static const char *k_mfs =
+     "  o_col = c;\n"
+     "}\n";
+ 
++/* The same result for a mesh whose textures are all RGBA and filtered by the
++ * GPU (r_tex_direct): no branches, and half precision for what ends up in 8
++ * bits (Arm GPU Best Practices: precision, branches, samplers). */
++static const char *k_mfs_direct =
++    "uniform mediump vec3 u_fogcol;\n"
++    "uniform mediump sampler2D u_tex;\n"
++    "in vec2 v_uv;\n"
++    "in vec4 v_colw;\n"
++    "in float v_fogw;\n"
++    "in float v_w;\n"
++    "in float v_adc;\n"
++    "out mediump vec4 o_col;\n"
++    "void main() {\n"
++    "  if (v_adc > 0.0) discard;  /* ADC: the GS does not draw this triangle */\n"
++    "  float iw = 1.0 / v_w;\n"
++    "  mediump vec4 v_col = v_colw * (iw / 128.0);\n"
++    "  mediump vec4 c = min(texture(u_tex, v_uv) * v_col, vec4(1.0, 1.0, 1.0, 255.0 / 128.0));\n"
++    "  if (c.a * 128.0 < 1.0) discard;  /* GS TEST alpha != 0 */\n"
++    "#ifdef FOG\n"
++    "  mediump float f = v_fogw * (iw / 255.0);\n"
++    "  c.rgb = mix(u_fogcol, c.rgb, f);\n"
++    "#endif\n"
++    "  o_col = c;\n"
++    "}\n";
++
+ static GLuint mcompile(GLenum type, const char *body)
+ {
+     const char *src[2] = { gl_shader_header(), body };
+@@ -282,44 +335,73 @@ static GLuint mcompile(GLenum type, const char *body)
+     return s;
+ }
+ 
++/* k_mfs without the discards a variant leaves out */
++static char *mfs_variant(int v)
++{
++    static const char adc[] = "  if (v_adc > 0.0) discard;", atest[] = "  if (c.a * 128.0 < 1.0) discard;";
++    const char *body = (v & MV_DIRECT) ? k_mfs_direct : k_mfs, *def = (v & MV_FOG) ? "#define FOG 1\n" : "";
++    size_t d = strlen(def), n = strlen(body);
++    char *s = (char *)malloc(d + n + 1);
++    memcpy(s, def, d);
++    memcpy(s + d, body, n + 1);
++    char *q;
++    if (!(v & MV_ADC) && (q = strstr(s, adc))) memset(q, ' ', sizeof adc - 1);
++    if (!(v & MV_ATEST) && (q = strstr(s, atest))) memset(q, ' ', sizeof atest - 1);
++    return s;
++}
++
+ int r_mesh_init(void)
+ {
+     memset(&M, 0, sizeof M);
+-    GLuint vs = mcompile(GL_VERTEX_SHADER, k_mvs), fs = mcompile(GL_FRAGMENT_SHADER, k_mfs);
+-    if (!vs || !fs) return -1;
+-    M.prog = glCreateProgram();
+-    glAttachShader(M.prog, vs);
+-    glAttachShader(M.prog, fs);
+-    glBindAttribLocation(M.prog, 0, "a_pos");
+-    glBindAttribLocation(M.prog, 1, "a_nrm");
+-    glBindAttribLocation(M.prog, 2, "a_col");
+-    glBindAttribLocation(M.prog, 3, "a_uv");
+-    glLinkProgram(M.prog);
+-    GLint ok = 0;
+-    glGetProgramiv(M.prog, GL_LINK_STATUS, &ok);
+-    glDeleteShader(vs);
+-    glDeleteShader(fs);
+-    if (!ok) {
+-        char log[2048];
+-        glGetProgramInfoLog(M.prog, sizeof log, NULL, log);
+-        fprintf(stderr, "mesh link failed:\n%s\n", log);
+-        return -1;
+-    }
+-#define U(n) M.n = glGetUniformLocation(M.prog, #n)
+-    U(u_mvp); U(u_vp); U(u_vpz); U(u_flags); U(u_cscale); U(u_lclamp); U(u_mod); U(u_matcol); U(u_uv0); U(u_uv1);
+-    U(u_uv3); U(u_fog); U(u_fogcol); U(u_ldir); U(u_lcol); U(u_lamb); U(u_mode); U(u_linear);
+-    U(u_clamp); U(u_tex); U(u_pal); U(u_palrow); U(u_clipm); U(u_adc);
++    for (int v = 0; v < MV_N; v++) {
++        if ((v & MV_FOG) && !(v & MV_DIRECT)) continue; /* the general program always has fog */
++        char *src = mfs_variant(v);
++        GLuint vs = mcompile(GL_VERTEX_SHADER, k_mvs), fs = mcompile(GL_FRAGMENT_SHADER, src);
++        free(src);
++        if (!vs || !fs) return -1;
++        GLuint prog = glCreateProgram();
++        glAttachShader(prog, vs);
++        glAttachShader(prog, fs);
++        glBindAttribLocation(prog, 0, "a_pos");
++        glBindAttribLocation(prog, 1, "a_nrm");
++        glBindAttribLocation(prog, 2, "a_col");
++        glBindAttribLocation(prog, 3, "a_uv");
++        extern double plat_now_ms(void), r_step_ms[4];
++        double t0 = plat_now_ms();
++        glLinkProgram(prog);
++        { GLint okl; glGetProgramiv(prog, GL_LINK_STATUS, &okl); }
++        r_step_ms[1] += plat_now_ms() - t0;
++        GLint ok = 0;
++        glGetProgramiv(prog, GL_LINK_STATUS, &ok);
++        glDeleteShader(vs);
++        glDeleteShader(fs);
++        if (!ok) {
++            char log[2048];
++            glGetProgramInfoLog(prog, sizeof log, NULL, log);
++            fprintf(stderr, "mesh link failed:\n%s\n", log);
++            return -1;
++        }
++        MLoc *L = &M.loc[v];
++#define U(n) L->n = glGetUniformLocation(prog, #n)
++        U(u_mvp); U(u_vp); U(u_vpz); U(u_flags); U(u_cscale); U(u_lclamp); U(u_mod); U(u_matcol); U(u_uv0); U(u_uv1);
++        U(u_uv3); U(u_fog); U(u_fogcol); U(u_ldir); U(u_lcol); U(u_lamb); U(u_mode); U(u_linear);
++        U(u_clamp); U(u_tex); U(u_pal); U(u_palrow); U(u_clipm); U(u_adc);
+ #undef U
+-    glUseProgram(M.prog);
+-    glUniform1i(M.u_tex, 0);
+-    glUniform1i(M.u_pal, 1);
++        glUseProgram(prog);
++        glUniform1i(L->u_tex, 0);
++        glUniform1i(L->u_pal, 1);
++        M.progs[v] = prog;
++    }
++    M.prog = M.progs[MV_ADC | MV_ATEST];
++    M.L = &M.loc[MV_ADC | MV_ATEST];
+     M.ok = 1;
+     return 0;
+ }
+ 
+ void r_mesh_shutdown(void)
+ {
+-    if (M.prog) glDeleteProgram(M.prog);
++    for (int v = 0; v < MV_N; v++)
++        if (M.progs[v]) glDeleteProgram(M.progs[v]);
+     M.ok = 0;
+ }
+ 
+@@ -538,12 +620,7 @@ static void build_mesh(FlModel *mdl, int mi, const Pol *p, size_t mo)
+     }
+     me->nverts = nv;
+     me->nidx = (int)nidx;
+-    for (int k = 0; k < 3; k++) { me->bmin[k] = 1e30f; me->bmax[k] = -1e30f; }
+-    for (int i = 0; i < nv; i++)
+-        for (int k = 0; k < 3; k++) {
+-            if (v[i].pos[k] < me->bmin[k]) me->bmin[k] = v[i].pos[k];
+-            if (v[i].pos[k] > me->bmax[k]) me->bmax[k] = v[i].pos[k];
+-        }
++    mesh_bounds(me, v, nv);
+     glGenVertexArrays(1, &me->vao);
+     glBindVertexArray(me->vao);
+     glGenBuffers(1, &me->vbo);
+@@ -813,6 +890,81 @@ void fl_set_clip_matrix(const float m[16])
+     M.have_clipm = m != NULL;
+ }
+ 
++/* Uniforms are sent only when they change: a call costs far more than the
++ * comparison, and most stay the same from one piece of a stage to the next. */
++static int u_new(GLint loc, const void *p, size_t n)
++{
++    if (loc < 0) return 0; /* not in this program */
++    if (loc >= U_LOCS || n > sizeof M.uv[0].v) return 1;
++    struct UVal *u = &M.uv[loc];
++    if (u->set && !memcmp(u->v, p, n)) return 0;
++    u->set = 1;
++    memcpy(u->v, p, n);
++    return 1;
++}
++static void u_1i(GLint l, GLint v) { if (u_new(l, &v, sizeof v)) glUniform1i(l, v); }
++static void u_1f(GLint l, float v) { if (u_new(l, &v, sizeof v)) glUniform1f(l, v); }
++static void u_2fv(GLint l, int n, const float *v) { if (u_new(l, v, (size_t)n * 8)) glUniform2fv(l, n, v); }
++static void u_3fv(GLint l, int n, const float *v) { if (u_new(l, v, (size_t)n * 12)) glUniform3fv(l, n, v); }
++static void u_4fv(GLint l, int n, const float *v) { if (u_new(l, v, (size_t)n * 16)) glUniform4fv(l, n, v); }
++static void u_m4(GLint l, const float *v) { if (u_new(l, v, 64)) glUniformMatrix4fv(l, 1, GL_FALSE, v); }
++
++/* MV_ADC can be left out when no vertex can be outside the clip box: the
++ * corners of the mesh bounds, through the clip matrix, are inside it with a
++ * margin (w > 0 makes the box convex, so every vertex is inside too). */
++static int mesh_inside_clip(const MMesh *me, const float wv[16])
++{
++    float cm[16];
++    if (!(me->bmin[0] <= me->bmax[0])) return 0;
++    fl_mat_mul(cm, wv, M.clipm);
++    for (int c = 0; c < 8; c++) {
++        float p[3] = { (c & 1) ? me->bmax[0] : me->bmin[0], (c & 2) ? me->bmax[1] : me->bmin[1], (c & 4) ? me->bmax[2] : me->bmin[2] };
++        float k[4];
++        for (int j = 0; j < 4; j++) k[j] = p[0] * cm[j] + p[1] * cm[4 + j] + p[2] * cm[8 + j] + cm[12 + j];
++        float lim = k[3] * 0.999f;
++        if (!(k[3] > 0.f) || fabsf(k[0]) > lim || fabsf(k[1]) > lim || fabsf(k[2]) > lim) return 0;
++    }
++    return 1;
++}
++
++/* MV_ATEST can be left out when no fragment can have alpha below 1 (GS
++ * units): texture alpha (0..1) times vertex alpha (GS units), each at its
++ * lowest; interpolation stays between the vertex values.  Margins cover
++ * the shader's floor() and float rounding. */
++static int mesh_alpha_safe(const MMesh *me, int flags, float moda)
++{
++    for (int r = 0; r < me->nrange; r++) {
++        const MRange *rg = &me->range[r];
++        if (!rg->count) continue;
++        float vmin;
++        if (flags & MF_LIT) vmin = floorf(128.f * rg->diffuse[3]) * moda * 0.9999f - 1.f;
++        else if (flags & MF_MATCOL) vmin = floorf(rg->diffuse[3] * 128.f * moda); /* u_matcol.a as uploaded */
++        else vmin = me->amin * 0.5f * moda * 0.9999f - 1.f;
++        float tmin = 1.f;
++        if ((flags & MF_TEX) && me->textured && rg->tex) {
++            int mode, palrow = 0;
++            if (r_tex_gl(rg->tex, &mode, &palrow)) tmin = r_tex_alpha_min(rg->tex, palrow);
++        }
++        if (!(tmin * vmin >= 1.01f)) return 0;
++    }
++    return 1;
++}
++
++/* MV_DIRECT: textured, bilinear, and no range left that needs the palette in the shader */
++static int mesh_direct(const MMesh *me, int flags)
++{
++    if (!(flags & MF_TEX) || !me->textured || r_direct_off() || (r_state_ad0() & 0x10000)) return 0;
++    for (int r = 0; r < me->nrange; r++) {
++        const MRange *rg = &me->range[r];
++        int mode, palrow = 0;
++        if (!rg->count) continue;
++        if (!rg->tex || !r_tex_gl(rg->tex, &mode, &palrow)) continue; /* the white texture */
++        if (mode == RM_INDEX && !r_tex_direct(rg->tex, palrow)) return 0;
++    }
++    return 1;
++}
++
++long mesh_variant_count[MV_N]; /* testing: draws per program (MVC2_STATS_LOG) */
+ int fl_mesh_debug;
+ int fl_mesh_draw(FlModel *mdl, int i)
+ {
+@@ -823,11 +975,17 @@ int fl_mesh_draw(FlModel *mdl, int i)
+     if (me->dirty && me->cpu) { /* vertices the game rewrote in its VU1 packet (fl_clay_vertices) */
+         int nv = me->nverts < 0 ? -me->nverts : me->nverts;
+         glBindBuffer(GL_ARRAY_BUFFER, me->vbo);
+-        glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)(sizeof(MVtx) * (size_t)nv), me->cpu);
++        r_stream_verts((GLsizeiptr)(sizeof(MVtx) * (size_t)nv), me->cpu);
+         glBindBuffer(GL_ARRAY_BUFFER, 0);
++        mesh_bounds(me, me->cpu, nv);
+         me->dirty = 0;
+     }
+     if (r_discarding()) return 1; /* frame skip (r_set_discard): the logic ran, nothing is drawn */
++    {
++        static int skip = -1; /* testing: MVC2_SKIP_MESH=1 leaves the 3D out, to time the rest */
++        if (skip < 0) skip = getenv("MVC2_SKIP_MESH") != NULL;
++        if (skip) return 1;
++    }
+     r_canvas_bind();
+     uint32_t fmt = me->fmt;
+     /* descriptor colour scale (D_004779F0 +0x28, every setup callback reads it):
+@@ -848,8 +1006,25 @@ int fl_mesh_draw(FlModel *mdl, int i)
+     float hw = (float)(vi[2] / 2), hh = (float)((vi[3] / 2) / 2) * 2.f;
+     float ax = hw / 1.3333330154418945f / (FL_SCREEN_W / 2.f), bx = ((float)vi[0] + hw) / (FL_SCREEN_W / 2.f) - 1.f;
+     float ay = hh / (FL_SCREEN_H / 2.f), by = 1.f - ((float)vi[1] + hh) / (FL_SCREEN_H / 2.f);
++    {
++        static int off = -1, always = -1;
++        if (off < 0) off = getenv("MVC2_NO_ADC") != NULL;
++        if (always < 0) always = getenv("MVC2_MESH_DISCARD") != NULL; /* A/B testing: always the discarding program */
++        int adc = !off && M.have_clipm && !(me->desc == 19 || (me->desc >= 44 && me->desc <= 48));
++        float moda = mod ? gsf(r_global_mod(), 24) / 255.f : 1.f;
++        int v = MV_ADC | MV_ATEST;
++        if (!always) {
++            if (!adc || mesh_inside_clip(me, wv)) v &= ~MV_ADC;
++            if (mesh_alpha_safe(me, flags, moda)) v &= ~MV_ATEST;
++        }
++        if (mesh_direct(me, flags)) v |= MV_DIRECT | ((flags & MF_FOG) ? MV_FOG : 0);
++        M.prog = M.progs[v];
++        M.L = &M.loc[v];
++        M.uv = M.uval[v];
++        mesh_variant_count[v]++;
++    }
+     glUseProgram(M.prog);
+-    glUniformMatrix4fv(M.u_mvp, 1, GL_FALSE, mvp);
++    u_m4(M.L->u_mvp, mvp);
+     {
+         /* Trivial reject (every VU1 program but the clipping ones, 19 and
+          * 44-46, and the special 47/48): each vertex is transformed by the
+@@ -863,34 +1038,34 @@ int fl_mesh_draw(FlModel *mdl, int i)
+         int adc = !off && M.have_clipm && !(me->desc == 19 || (me->desc >= 44 && me->desc <= 48));
+         float cm[16];
+         if (adc) fl_mat_mul(cm, wv, M.clipm);
+-        glUniformMatrix4fv(M.u_clipm, 1, GL_FALSE, adc ? cm : mvp);
+-        glUniform1i(M.u_adc, adc);
++        u_m4(M.L->u_clipm, adc ? cm : mvp);
++        u_1i(M.L->u_adc, adc);
+     }
+     {
+         float vp[4] = { ax, bx, ay, by };
+-        glUniform4fv(M.u_vp, 1, vp);
++        u_4fv(M.L->u_vp, 1, vp);
+     }
+-    glUniform1f(M.u_vpz, -(vf[1] - vf[0]));
++    u_1f(M.L->u_vpz, -(vf[1] - vf[0]));
+     uint32_t g = r_global_mod();
+     float modv[4] = { 1.f, 1.f, 1.f, 1.f };
+     if (mod) { modv[0] = gsf(g, 16) / 255.f; modv[1] = gsf(g, 8) / 255.f; modv[2] = gsf(g, 0) / 255.f; modv[3] = gsf(g, 24) / 255.f; }
+-    glUniform4fv(M.u_mod, 1, modv);
++    u_4fv(M.L->u_mod, 1, modv);
+     float cs[4] = { 0.5f, 0.5f, 0.5f, 0.5f };
+     if (!me->textured) cs[0] = cs[1] = cs[2] = 1.f; /* func_003EEC30 kind 0x25: rgb not halved */
+-    glUniform4fv(M.u_cscale, 1, cs);
+-    glUniform1f(M.u_lclamp, cscale);
++    u_4fv(M.L->u_cscale, 1, cs);
++    u_1f(M.L->u_lclamp, cscale);
+     const float *u1a = r_matrix(0x1A);
+-    glUniform4fv(M.u_uv0, 1, u1a + 0);
+-    glUniform4fv(M.u_uv1, 1, u1a + 4);
+-    glUniform4fv(M.u_uv3, 1, u1a + 12);
++    u_4fv(M.L->u_uv0, 1, u1a + 0);
++    u_4fv(M.L->u_uv1, 1, u1a + 4);
++    u_4fv(M.L->u_uv3, 1, u1a + 12);
+     float fn, ff;
+     r_fog_params(&fn, &ff);
+     float fog[2] = { ff, (ff - fn) != 0.f ? 1.f / (ff - fn) : 1e30f };
+-    glUniform2fv(M.u_fog, 1, fog);
++    u_2fv(M.L->u_fog, 1, fog);
+     uint32_t fc = r_fog_color();
+     float fogc[3] = { gsf(fc, 16) / 255.f, gsf(fc, 8) / 255.f, gsf(fc, 0) / 255.f };
+-    glUniform3fv(M.u_fogcol, 1, fogc);
+-    glUniform1i(M.u_flags, flags);
++    u_3fv(M.L->u_fogcol, 1, fogc);
++    u_1i(M.L->u_flags, flags);
+     /* lights (func_003E1B20): model-space directions to the lights */
+     float ldir[9], lamb_base[3];
+     if (lit) {
+@@ -913,15 +1088,15 @@ int fl_mesh_draw(FlModel *mdl, int i)
+             memcpy(&a0, l0 + 0x24 + 4 * k, 4); memcpy(&a1, l1 + 0x24 + 4 * k, 4); memcpy(&a2, l2 + 0x24 + 4 * k, 4);
+             lamb_base[k] = cscale * (a2 + (a0 + a1)) + gsf(e, 16 - 8 * k) / 255.f * cscale;
+         }
+-        glUniform3fv(M.u_ldir, 3, ldir);
++        u_3fv(M.L->u_ldir, 3, ldir);
+     }
+     /* texture state at draw time (func_003EFF10 -> func_003F0070 with D_004C2AD0) */
+     int linear = (r_state_ad0() & 0x10000) ? 0 : 1, clamp = (r_state_ad0() & 0x20000) ? 1 : 0;
+-    glUniform1i(M.u_linear, linear);
+-    glUniform1i(M.u_clamp, clamp);
++    u_1i(M.L->u_linear, linear);
++    u_1i(M.L->u_clamp, clamp);
+     r_apply_state();
+     glActiveTexture(GL_TEXTURE1);
+-    glBindTexture(GL_TEXTURE_2D, r_pal_texture());
++    glBindTexture(GL_TEXTURE_2D, r_pal_texture(0));
+     glActiveTexture(GL_TEXTURE0);
+     glBindVertexArray(me->vao);
+     GLenum it = me->nverts < 0 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
+@@ -932,22 +1107,28 @@ int fl_mesh_draw(FlModel *mdl, int i)
+         int mode = RM_RGBA, palrow = 0;
+         GLuint tex = 0;
+         if (me->textured && rg->tex) tex = r_tex_gl(rg->tex, &mode, &palrow);
++        if (tex && mode == RM_INDEX && linear) {
++            GLuint d = r_tex_direct(rg->tex, palrow);
++            if (d) { tex = d; mode = RM_RGBA; }
++        }
+         if (!tex) { tex = r_white_texture(); mode = RM_RGBA; }
++        if (mode == RM_INDEX) {
++            glActiveTexture(GL_TEXTURE1);
++            glBindTexture(GL_TEXTURE_2D, r_pal_texture(palrow));
++            glActiveTexture(GL_TEXTURE0);
++        }
+         glBindTexture(GL_TEXTURE_2D, tex);
+         if (mode == RM_RGBA) {
+             GLint f = linear ? GL_LINEAR : GL_NEAREST, wr = clamp ? GL_CLAMP_TO_EDGE : GL_REPEAT;
+-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, f);
+-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, f);
+-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wr);
+-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wr);
++            r_tex_params(tex, f, wr);
+         }
+-        glUniform1i(M.u_mode, mode);
+-        glUniform1f(M.u_palrow, (float)palrow);
++        u_1i(M.L->u_mode, mode);
++        u_1f(M.L->u_palrow, (float)palrow);
+         /* material colour packet (func_003EFA40 case 0 + microcode): rgb clamped to 128 */
+         float mc[4];
+         for (int k = 0; k < 3; k++) mc[k] = floorf(fminf(rg->diffuse[k] * cscale, cscale) * modv[k]);
+         mc[3] = floorf(rg->diffuse[3] * 128.f * modv[3]);
+-        glUniform4fv(M.u_matcol, 1, mc);
++        u_4fv(M.L->u_matcol, 1, mc);
+         if (lit) {
+             float lc[12], la[4];
+             for (int k = 0; k < 3; k++) {
+@@ -961,8 +1142,8 @@ int fl_mesh_draw(FlModel *mdl, int i)
+             }
+             for (int c = 0; c < 3; c++) la[c] = fminf(cscale, lamb_base[c] * rg->c0[c]);
+             la[3] = floorf(128.f * rg->diffuse[3]);
+-            glUniform4fv(M.u_lcol, 3, lc);
+-            glUniform4fv(M.u_lamb, 1, la);
++            u_4fv(M.L->u_lcol, 3, lc);
++            u_4fv(M.L->u_lamb, 1, la);
+         }
+         glDrawElements(GL_TRIANGLES, rg->count, it, (void *)(uintptr_t)((size_t)rg->first * isz));
+         r_count_draw(rg->count);
+diff --git a/port/render/swgl.c b/port/render/swgl.c
+index 711cf530e..dd45c3a00 100644
+--- a/port/render/swgl.c
++++ b/port/render/swgl.c
+@@ -1323,6 +1323,9 @@ void swgl_install(void)
+ PORT_GL_FUNCS(PORT_GL_DEF)
+ #undef PORT_GL_DEF
+ void gl_clear_depth(float d) { swgl_clear_depth(d); }
++void gl_drop_depth(void) {}
++void gl_start_drawing(void) {}
++GLuint gl_window_fb;
+ int gl_load(int is_es) { (void)is_es; swgl_install(); return 0; }
+ int gl_is_es(void) { return 1; }
+ const char *gl_shader_header(void) { return ""; }
+diff --git a/port/tools/gen_link_glue.py b/port/tools/gen_link_glue.py
+index 065ab91ad..09344136b 100644
+--- a/port/tools/gen_link_glue.py
++++ b/port/tools/gen_link_glue.py
+@@ -262,7 +262,9 @@ def gen_glue(a):
+     if wasm:
+         D.append('#define GLUE_ALIAS(name, base, off, size) __asm__(".globl " #name "\\n.set " #name ", " #base "+" #off "\\n");')
+     else:
+-        D.append('#define GLUE_ALIAS(name, base, off, size) __asm__(".globl " #name "\\n.type " #name ",@object\\n.set " #name ", " #base "+" #off "\\n.size " #name ", " #size "\\n");')
++        # '@' starts a comment in ARM assembly: there the type is written %object
++        D.append('#if defined(__arm__)\n#define GLUE_TYPE_OBJECT "%object"\n#else\n#define GLUE_TYPE_OBJECT "@object"\n#endif')
++        D.append('#define GLUE_ALIAS(name, base, off, size) __asm__(".globl " #name "\\n.type " #name "," GLUE_TYPE_OBJECT "\\n.set " #name ", " #base "+" #off "\\n.size " #name ", " #size "\\n");')
+     # BSS blob, sizes from neighbouring catalog addresses
+     bss_size = L.BSS_END - L.BSS_START
+     D.append(f"\n/* EE BSS 0x{L.BSS_START:08X}..0x{L.BSS_END:08X} (crt0 zeroes it; so does the host loader) */")
+diff --git a/port/tools/hostify.py b/port/tools/hostify.py
+index fb4d8957d..e30bd8130 100644
+--- a/port/tools/hostify.py
++++ b/port/tools/hostify.py
+@@ -58,6 +58,9 @@ Rewrites (evidence in port/docs/HOST_BUILD_ISSUES.md):
+                 That whole expression becomes PS2_VA_START_HERE(last), a host
+                 va_start whose va_list (a plain pointer on i386 and wasm32)
+                 the game's own vfprintf reads with __builtin_va_arg.
++  R25 va_list   a __builtin_va_list variable passed to a (non-builtin) call
++                becomes PS2_VA_PTR(v): a struct on 32-bit ARM, passed by its
++                pointer member like the pointer the callee was written for.
+   R12 sigs      (needs host_sigs.json, see configure()) one canonical
+                 prototype per function whose callers disagree with its
+                 definition: declarations replaced, calls given the callee's
+@@ -1352,6 +1355,66 @@ def tailfwd_calls(toks, path):
+     return out
+ 
+ 
++def va_list_args(toks):
++    """R25: a `__builtin_va_list` variable passed as an argument of a call that
++    is not a __builtin (the game hands its va_list to vfprintf-like functions
++    whose canonical prototype has a pointer-sized int there) is passed as
++    PS2_VA_PTR(v): the variable itself on i386 and wasm32, where va_list is a
++    pointer, and its pointer member on 32-bit ARM, where it is a struct."""
++    names = set()
++    for i, t in enumerate(toks):
++        if t == ("ident", "__builtin_va_list"):
++            # a variable of that type; not a typedef naming it (newlib's vfprintf
++            # has its own va_list typedef and passes it to functions that take one)
++            b = i - 1
++            while b >= 0 and toks[b][0] in ("ws", "comment"):
++                b -= 1
++            if b >= 0 and toks[b] == ("ident", "typedef"):
++                continue
++            j = i + 1
++            while j < len(toks) and toks[j][0] in ("ws", "comment"):
++                j += 1
++            if j < len(toks) and toks[j][0] == "ident":
++                names.add(toks[j][1])
++    if not names:
++        return toks
++
++    def neighbour(i, step):
++        j = i + step
++        while 0 <= j < len(toks) and toks[j][0] in ("ws", "comment"):
++            j += step
++        return j
++
++    out = list(toks)
++    for i, t in enumerate(toks):
++        if t[0] != "ident" or t[1] not in names:
++            continue
++        p, n = neighbour(i, -1), neighbour(i, 1)
++        if not (0 <= p and n < len(toks) and toks[p][1] in ("(", ",") and toks[n][1] in (")", ",")):
++            continue
++        # the call this is an argument of: the unmatched "(" before it, and its name
++        depth, k = 0, p if toks[p][1] == "(" else i
++        if toks[p][1] == ",":
++            k = p
++            while k >= 0:
++                v = toks[k][1] if toks[k][0] == "punct" else None
++                if v == ")":
++                    depth += 1
++                elif v == "(":
++                    if depth == 0:
++                        break
++                    depth -= 1
++                k -= 1
++        if k < 0 or toks[k][1] != "(":
++            continue
++        f = neighbour(k, -1)
++        if f < 0 or toks[f][0] != "ident" or toks[f][1].startswith("__builtin") \
++                or toks[f][1] in ("va_arg", "va_start", "va_end", "va_copy"):
++            continue
++        out[i] = ("ident", "PS2_VA_PTR(%s)" % t[1])
++    return out
++
++
+ def unshadow_args(toks):
+     """R12 passes `v__arg` (the entry value) for a parameter the C reuses as
+     a local; where R19 did not rename that parameter (it is not written in
+@@ -2419,6 +2482,8 @@ def transform(text, path="?"):
+         toks = tailfwd_calls(toks, path)  # R22
+         if RET24 or CONST24:
+             toks = lex(return_values(text_of(toks), path))  # R24
++    # R25 before R12: SigRewriter merges a rewritten call into one token
++    toks = va_list_args(toks)  # R25
+     statics = set(static_defs(toks)) if path.endswith(".c") else set()
+     sr = None
+     if SIGS is not None:
+diff --git a/port/tools/link_catalog.py b/port/tools/link_catalog.py
+index 87e63f4bb..f514fbe83 100644
+--- a/port/tools/link_catalog.py
++++ b/port/tools/link_catalog.py
+@@ -286,6 +286,10 @@ HOST_LIBS = [
+     # i386 desktop: glibc, libm, libgcc
+     "/usr/lib32/libc.so.6", "/usr/lib32/libm.so.6",
+     "/usr/lib/gcc/x86_64-linux-gnu/13/32/libgcc.a",
++    "/usr/lib/gcc/x86_64-linux-gnu/14/32/libgcc.a",
++    # armhf desktop (port/cmake/armhf-clang.cmake): glibc, libm, libgcc
++    "/usr/lib/arm-linux-gnueabihf/libc.so.6", "/usr/lib/arm-linux-gnueabihf/libm.so.6",
++    "/usr/lib/gcc-cross/arm-linux-gnueabihf/14/libgcc.a",
+ ]
+ 
+ 
+diff --git a/port/tools/prof_report.py b/port/tools/prof_report.py
+new file mode 100644
+index 000000000..179b7ebc5
+--- /dev/null
++++ b/port/tools/prof_report.py
+@@ -0,0 +1,65 @@
++#!/usr/bin/env python3
++"""prof_report.py PROFILE UNSTRIPPED-BINARY [N] [LIBDIR]: where MVC2_PROF's samples fell, by function,
++for the main thread; LIBDIR holds copies of the device's libraries for their exported names."""
++import bisect, collections, os, subprocess, sys
++prof, binary = sys.argv[1:3]
++top = int(sys.argv[3]) if len(sys.argv) > 3 else 40
++libs = sys.argv[4] if len(sys.argv) > 4 else ''
++libsyms = {}
++def lib(path, v):
++    n = path.rsplit('/', 1)[-1]
++    if n not in libsyms:
++        r = []
++        if libs and os.path.exists(os.path.join(libs, n)):
++            for l in subprocess.run(['nm', '-Dn', '--defined-only', os.path.join(libs, n)], capture_output=True, text=True).stdout.splitlines():
++                p = l.split()
++                if len(p) == 3 and p[1] in 'tTwWi': r.append((int(p[0], 16) & ~1, p[2].split('@')[0]))
++        libsyms[n] = r
++    r = libsyms[n]
++    k = bisect.bisect_right(r, (v, '~')) - 1
++    return '[%s]%s' % (n[:12], ' ' + r[k][1] + '+%x' % ((v - r[k][0]) & ~0x3f) if k >= 0 else '')
++syms = []
++for l in subprocess.run(['nm', '-n', '--defined-only', binary], capture_output=True, text=True).stdout.splitlines():
++    p = l.split()
++    if len(p) == 3 and p[1] in 'tTwW' and not p[2].startswith('$'):
++        syms.append((int(p[0], 16) & ~1, p[2]))
++addr = [a for a, _ in syms]
++maps, fn, callers, total = [], collections.Counter(), collections.defaultdict(collections.Counter), 0
++def name(pc):
++    for lo, hi, off, path in maps:
++        if lo <= pc < hi:
++            if not path.endswith('/mvc2'):
++                return lib(path, pc - lo + off)
++            v = pc - base
++            k = bisect.bisect_right(addr, v) - 1
++            return syms[k][1] if k >= 0 else hex(v)
++    return '?'
++first = []
++for l in open(prof):
++    if l.startswith('map '):
++        p = l.split()
++        lo, hi = (int(x, 16) for x in p[1].split('-'))
++        path = p[6] if len(p) > 6 else '[anon]'
++        maps.append((lo, hi, int(p[3], 16), path))
++        continue
++    first.append(l)
++# load base: the first program header with X is at virtual address V, file offset O
++ph = subprocess.run(['readelf', '-lW', binary], capture_output=True, text=True).stdout
++base = 0
++for l in ph.splitlines():
++    p = l.split()
++    if p and p[0] == 'LOAD' and 'E' in ''.join(p[6:-1]):
++        lo, hi, off, path = next(m for m in maps if m[3].endswith('/mvc2'))
++        base = lo - (int(p[2], 16) & ~0xfff) - (off - (int(p[1], 16) & ~0xfff))
++        break
++threads = collections.Counter()
++for l in first:
++    p = l.split()
++    threads[p[2]] += 1
++    if p[2] != os.environ.get('PROF_THREAD', '0'): continue
++    pc, lr = int(p[0], 16), int(p[1], 16)
++    n = name(pc); fn[n] += 1; total += 1
++    callers[n][name(lr)] += 1
++print('threads', dict(threads.most_common(8)), '- main:', total, 'samples')
++for n, c in fn.most_common(top):
++    print('%5.1f%% %6d  %-34s %s' % (100 * c / total, c, n, ' '.join('%s:%d' % x for x in callers[n].most_common(3))))
